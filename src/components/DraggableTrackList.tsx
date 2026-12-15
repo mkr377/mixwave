@@ -38,6 +38,7 @@ interface DraggableRowProps {
   track: UnifiedTrack;
   index: number;
   isCurrent: boolean;
+  isDraggingAny: boolean;
   isHiddenSlot: boolean;
   shiftTo: number;
   onPrepareGrab: (index: number, pageY: number) => void;
@@ -51,6 +52,7 @@ const DraggableRow = React.memo(function DraggableRow({
   track,
   index,
   isCurrent,
+  isDraggingAny,
   isHiddenSlot,
   shiftTo,
   onPrepareGrab,
@@ -64,29 +66,29 @@ const DraggableRow = React.memo(function DraggableRow({
   const prevShiftToRef = useRef(0);
 
   useEffect(() => {
-    if (prevShiftToRef.current === shiftTo) return;
-    prevShiftToRef.current = shiftTo;
-    if (shiftTo === 0 && isHiddenSlot) {
+    if (!isDraggingAny) {
       shiftAnim.stopAnimation();
       shiftAnim.setValue(0);
+      prevShiftToRef.current = 0;
       return;
     }
+    if (prevShiftToRef.current === shiftTo) return;
+    prevShiftToRef.current = shiftTo;
     Animated.timing(shiftAnim, {
       toValue: shiftTo,
-      duration: shiftTo === 0 ? 90 : 130,
+      duration: 130,
       easing: Easing.out(Easing.cubic),
       useNativeDriver: USE_NATIVE_DRIVER,
     }).start();
-  }, [isHiddenSlot, shiftAnim, shiftTo]);
+  }, [isDraggingAny, shiftAnim, shiftTo]);
 
-  // Ensure recycled/reordered rows always start clean when no drag is active.
   useLayoutEffect(() => {
-    if (shiftTo === 0) {
+    if (!isDraggingAny) {
       shiftAnim.stopAnimation();
       shiftAnim.setValue(0);
       prevShiftToRef.current = 0;
     }
-  }, [index, shiftAnim, shiftTo]);
+  }, [index, isDraggingAny, shiftAnim]);
 
   const stateRef = useRef({
     index,
@@ -152,7 +154,7 @@ const DraggableRow = React.memo(function DraggableRow({
           borderBottomColor: colors.separator,
           backgroundColor: colors.bgCell,
           opacity: isHiddenSlot ? 0 : 1,
-          transform: [{ translateY: shiftAnim }],
+          transform: isDraggingAny ? [{ translateY: shiftAnim }] : [{ translateY: 0 }],
         },
       ]}
     >
@@ -408,6 +410,7 @@ export function ReorderTracksModal({
           track={item}
           index={index}
           isCurrent={Boolean(currentTrackKey) && item.canonicalKey === currentTrackKey}
+          isDraggingAny={dragState !== null}
           isHiddenSlot={isHiddenSlot}
           shiftTo={shiftTo}
           onPrepareGrab={handlePrepareGrab}
@@ -451,12 +454,13 @@ export function ReorderTracksModal({
         <View style={[styles.topBar, { borderBottomColor: colors.separator }]}>
           <View style={styles.topBarLeft}>
             <Text allowFontScaling numberOfLines={1} style={[styles.topTitle, { color: colors.label }]}>
-              排序 · {title}（{tracks.length} 首）
+              排序 · {title}
             </Text>
             <Text allowFontScaling style={[styles.topSub, { color: colors.label2 }]}>
+              {tracks.length} 首 ·{' '}
               {Platform.OS === 'web'
-                ? '按住三横杠上下拖动，点箭头一键置顶'
-                : '按住三横杠微停片刻变红框后上下拖动，点箭头一键置顶'}
+                ? '按住三横杠拖动，点箭头置顶'
+                : '按住三横杠微停后拖动，点箭头置顶'}
             </Text>
           </View>
           <View style={styles.topBarActions}>
