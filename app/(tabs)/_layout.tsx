@@ -59,8 +59,8 @@ export default function TabsLayout(): React.ReactElement {
                     StyleSheet.absoluteFill,
                     {
                       backgroundColor: isDark
-                        ? 'rgba(28,28,30,0.80)'
-                        : 'rgba(255,255,255,0.78)',
+                        ? 'rgba(28,28,30,0.95)'
+                        : 'rgba(255,255,255,0.95)',
                     },
                   ]}
                 />

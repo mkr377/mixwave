@@ -38,11 +38,11 @@ export function GlassSurface({
     : isAndroid
       ? blurOnAndroid
         ? isDark
-          ? 'rgba(28, 28, 30, 0.80)'
-          : 'rgba(255, 255, 255, 0.80)'
+          ? 'rgba(28, 28, 30, 0.94)'
+          : 'rgba(255, 255, 255, 0.94)'
         : isDark
-          ? 'rgba(28, 28, 30, 0.90)'
-          : 'rgba(255, 255, 255, 0.90)'
+          ? 'rgba(28, 28, 30, 0.96)'
+          : 'rgba(255, 255, 255, 0.96)'
       : colors.glassTint;
   const resolvedIntensity = isIOS ? Math.min(intensity, 42) : intensity;
   return (

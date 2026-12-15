@@ -840,7 +840,10 @@ export default function PlayerScreen(): React.ReactElement {
       <View
         style={[
           StyleSheet.absoluteFillObject,
-          { backgroundColor: colors.bgGrouped, opacity: 0.62 },
+          {
+            backgroundColor: colors.bgGrouped,
+            opacity: Platform.OS === 'android' ? 0.74 : 0.62,
+          },
         ]}
       />
 
