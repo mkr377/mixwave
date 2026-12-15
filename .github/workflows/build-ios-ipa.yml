@@ -1,0 +1,84 @@
+name: Build iOS IPA (Dynamic Island)
+
+on:
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: Build configuration (Release or Debug)
+        required: false
+        default: Release
+        type: choice
+        options:
+          - Release
+          - Debug
+  push:
+    tags:
+      - 'ios-v*'
+
+jobs:
+  build-ios-ipa:
+    runs-on: macos-15
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Install JS dependencies
+        run: pnpm install --frozen-lockfile || pnpm install
+
+      - name: Run TypeScript check & tests
+        run: |
+          pnpm run typecheck
+          pnpm run test
+
+      - name: Generate native iOS project (with Dynamic Island extension)
+        run: npx expo prebuild --platform ios --clean --no-install
+
+      - name: Install CocoaPods dependencies
+        working-directory: ios
+        run: pod install --repo-update
+
+      - name: Build unsigned iOS archive
+        working-directory: ios
+        env:
+          BUILD_CONFIG: ${{ github.event.inputs.configuration || 'Release' }}
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -workspace MixWave.xcworkspace \
+            -scheme MixWave \
+            -configuration "$BUILD_CONFIG" \
+            -sdk iphoneos \
+            -archivePath "$PWD/build/MixWave.xcarchive" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            archive | tee build-ios.log | tail -n 120
+
+      - name: Package unsigned IPA
+        working-directory: ios
+        run: |
+          rm -rf build/Payload build/MixWave-iOS-unsigned.ipa
+          mkdir -p build/Payload
+          cp -R build/MixWave.xcarchive/Products/Applications/MixWave.app build/Payload/
+          cd build
+          zip -qry MixWave-iOS-unsigned.ipa Payload
+          ls -lh MixWave-iOS-unsigned.ipa
+
+      - name: Upload iOS IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MixWave-iOS-unsigned-ipa
+          path: ios/build/MixWave-iOS-unsigned.ipa
+          retention-days: 30

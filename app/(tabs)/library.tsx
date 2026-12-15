@@ -1,0 +1,1943 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  ActivityIndicator,
+  Alert,
+  Modal,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
+import { Ionicons } from '@expo/vector-icons';
+import { useLocalSearchParams } from 'expo-router';
+import type { SourceBinding, UnifiedTrack } from '../../src/core/models';
+import type { PlaylistPlatformInput } from '../../src/core/playlist/PlaylistImporter';
+import {
+  CoverImage,
+  FeedbackPressable,
+  GlassSurface,
+  PlayingSpectrum,
+  TrackRow,
+} from '../../src/components';
+import { useResponsive, useTheme } from '../../src/theme';
+import { radii, spacing, typeScale, touchTarget } from '../../src/theme/tokens';
+import { useLibraryStore } from '../../src/store/libraryStore';
+import { useDownloadStore } from '../../src/store/downloadStore';
+import { usePlayerStore } from '../../src/store/playerStore';
+import { useSyncStore } from '../../src/store/syncStore';
+import { getDownloadManager } from '../../src/services/downloadService';
+import { playTrack } from '../../src/services/playbackService';
+import { importAndSavePlaylist } from '../../src/services/playlistImportService';
+import { enrichMissingTrackCovers } from '../../src/services/coverEnrichService';
+import { resolveWebDownloadUri } from '../../src/platform/webDownloadStore';
+
+const IMPORT_PLATFORMS: Array<{ key: PlaylistPlatformInput; label: string }> = [
+  { key: 'auto', label: '自动识别' },
+  { key: 'netease', label: '网易云' },
+  { key: 'qq', label: 'QQ音乐' },
+  { key: 'kuwo', label: '酷我' },
+];
+
+type SectionKey = 'all' | 'favorites' | 'playlists' | 'downloads' | 'recent';
+
+const SECTIONS: Array<{ key: SectionKey; label: string }> = [
+  { key: 'all', label: '全部' },
+  { key: 'favorites', label: '我喜欢的' },
+  { key: 'playlists', label: '歌单' },
+  { key: 'downloads', label: '本地下载' },
+  { key: 'recent', label: '最近播放' },
+];
+
+function trackFromDownloadRecord(
+  record: {
+    canonicalKey: string;
+    title: string;
+    artists: string[];
+    album?: string;
+    durationMs: number;
+    providerId: string;
+    sourceTrackId: string;
+    quality: UnifiedTrack['primaryBinding']['quality'];
+    coverUrl?: string;
+  },
+  resolvedCoverUrl?: string,
+): UnifiedTrack {
+  const binding: SourceBinding = {
+    providerId: record.providerId,
+    sourceTrackId: record.sourceTrackId,
+    quality: record.quality,
+  };
+  return {
+    canonicalKey: record.canonicalKey,
+    meta: {
+      title: record.title,
+      artists: record.artists,
+      album: record.album,
+      coverUrl: resolvedCoverUrl ?? record.coverUrl,
+      durationMs: record.durationMs,
+    },
+    primaryBinding: binding,
+    bindings: [binding],
+  };
+}
+
+export default function LibraryScreen(): React.ReactElement {
+  const params = useLocalSearchParams<{
+    action?: string;
+    section?: string;
+    playlistId?: string;
+    ts?: string;
+  }>();
+  const { colors } = useTheme();
+  const { isDesktop, contentWidth, contentPadding } = useResponsive();
+  const innerDesktopWidth = Math.min(1160, Math.max(480, contentWidth - contentPadding * 2));
+  const favorites = useLibraryStore((s) => s.favorites);
+  const favoritesCoverUrl = useLibraryStore((s) => s.favoritesCoverUrl);
+  const playlists = useLibraryStore((s) => s.playlists);
+  const recentTracks = useLibraryStore((s) => s.recentTracks);
+  const toggleFavorite = useLibraryStore((s) => s.toggleFavorite);
+  const addFavorites = useLibraryStore((s) => s.addFavorites);
+  const setFavoritesCover = useLibraryStore((s) => s.setFavoritesCover);
+  const createPlaylist = useLibraryStore((s) => s.createPlaylist);
+  const renamePlaylist = useLibraryStore((s) => s.renamePlaylist);
+  const setPlaylistCover = useLibraryStore((s) => s.setPlaylistCover);
+  const deletePlaylist = useLibraryStore((s) => s.deletePlaylist);
+  const addTrackToPlaylist = useLibraryStore((s) => s.addTrackToPlaylist);
+  const removeTrackFromPlaylist = useLibraryStore((s) => s.removeTrackFromPlaylist);
+  const downloadRecords = useDownloadStore((s) => s.records);
+  const currentTrack = usePlayerStore((s) => s.currentTrack);
+  const isPlaying = usePlayerStore((s) => s.isPlaying);
+
+  const [section, setSection] = useState<SectionKey>('all');
+  const [offlineOnly, setOfflineOnly] = useState(false);
+  const [favoritesExpanded, setFavoritesExpanded] = useState(false);
+  const [recentExpanded, setRecentExpanded] = useState(false);
+  const [expandedPlaylistId, setExpandedPlaylistId] = useState<string | null>(null);
+  const [visibleLimits, setVisibleLimits] = useState<Record<string, number>>({});
+  const [coverPickerTarget, setCoverPickerTarget] = useState<
+    { kind: 'favorites' } | { kind: 'playlist'; id: string } | null
+  >(null);
+  const [playlistModalVisible, setPlaylistModalVisible] = useState(false);
+  const [playlistModalMode, setPlaylistModalMode] = useState<'create' | 'rename'>('create');
+  const [playlistModalTargetId, setPlaylistModalTargetId] = useState<string | null>(null);
+  const [playlistName, setPlaylistName] = useState('');
+
+  const [importModalVisible, setImportModalVisible] = useState(false);
+  const [importPlatform, setImportPlatform] = useState<PlaylistPlatformInput>('auto');
+  const [importInput, setImportInput] = useState('');
+  const [importCustomName, setImportCustomName] = useState('');
+  const [importing, setImporting] = useState(false);
+  const [importError, setImportError] = useState<string | null>(null);
+
+  useEffect(() => {
+    getDownloadManager();
+  }, []);
+
+  const libraryCoverMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const track of [
+      ...favorites,
+      ...playlists.flatMap((p) => p.tracks),
+      ...recentTracks,
+    ]) {
+      const url = track.meta.coverUrl?.trim();
+      if (url && !map.has(track.canonicalKey)) {
+        map.set(track.canonicalKey, url);
+      }
+    }
+    return map;
+  }, [favorites, playlists, recentTracks]);
+
+  const getDownloadCovers = (record: (typeof downloadRecords)[number]): string[] => {
+    const out: string[] = [];
+    if (record.coverUri) {
+      const local =
+        Platform.OS === 'web'
+          ? resolveWebDownloadUri(record.coverUri)
+          : record.coverUri;
+      if (local && /^(https?:|file:|blob:|data:)/i.test(local)) {
+        out.push(local);
+      }
+    }
+    const remote = record.coverUrl?.trim();
+    if (remote && !out.includes(remote)) out.push(remote);
+    const fromLib = libraryCoverMap.get(record.canonicalKey);
+    if (fromLib && !out.includes(fromLib)) out.push(fromLib);
+    return out;
+  };
+
+  useEffect(() => {
+    if (recentTracks.some((t) => !t.meta.coverUrl)) {
+      void enrichMissingTrackCovers(recentTracks);
+    }
+  }, [recentTracks]);
+
+  useEffect(() => {
+    const missing = downloadRecords
+      .filter((r) => !r.coverUrl && !libraryCoverMap.has(r.canonicalKey))
+      .map((r) => trackFromDownloadRecord(r));
+    if (missing.length > 0) {
+      void enrichMissingTrackCovers(missing);
+    }
+  }, [downloadRecords, libraryCoverMap]);
+
+  useEffect(() => {
+    if (params.action === 'import') {
+      setImportError(null);
+      setImportModalVisible(true);
+    }
+  }, [params.action, params.ts]);
+
+  useEffect(() => {
+    const nextSection = params.section as SectionKey | undefined;
+    if (
+      nextSection === 'all' ||
+      nextSection === 'favorites' ||
+      nextSection === 'playlists' ||
+      nextSection === 'downloads' ||
+      nextSection === 'recent'
+    ) {
+      setSection(nextSection);
+      if (nextSection === 'favorites') setFavoritesExpanded(true);
+      if (nextSection === 'recent') setRecentExpanded(true);
+    }
+    if (typeof params.playlistId === 'string' && params.playlistId.length > 0) {
+      setSection('playlists');
+      setExpandedPlaylistId(params.playlistId);
+    }
+  }, [params.section, params.playlistId, params.ts]);
+
+  const downloadedKeys = useMemo(
+    () =>
+      new Set(
+        downloadRecords
+          .filter((r) => r.status === 'completed')
+          .map((r) => r.canonicalKey),
+      ),
+    [downloadRecords],
+  );
+
+  const favoriteKeySet = useMemo(
+    () => new Set(favorites.map((t) => t.canonicalKey)),
+    [favorites],
+  );
+
+  const downloadStatusMap = useMemo(
+    () => new Map(downloadRecords.map((r) => [r.canonicalKey, r.status])),
+    [downloadRecords],
+  );
+
+  const coverPickerMeta = useMemo(() => {
+    if (!coverPickerTarget) return null;
+    if (coverPickerTarget.kind === 'favorites') {
+      return {
+        title: '我喜欢的音乐',
+        currentCoverUrl: favoritesCoverUrl,
+        tracks: favorites,
+      };
+    }
+    const playlist = playlists.find((p) => p.id === coverPickerTarget.id);
+    if (!playlist) return null;
+    return {
+      title: playlist.name,
+      currentCoverUrl: playlist.coverUrl,
+      tracks: playlist.tracks,
+    };
+  }, [coverPickerTarget, favorites, favoritesCoverUrl, playlists]);
+
+  const coverCandidateTracks = useMemo(() => {
+    if (!coverPickerMeta) return [];
+    const seenCover = new Set<string>();
+    const list: UnifiedTrack[] = [];
+    for (const track of coverPickerMeta.tracks) {
+      const url = track.meta.coverUrl;
+      if (!url || seenCover.has(url)) continue;
+      seenCover.add(url);
+      list.push(track);
+    }
+    return list;
+  }, [coverPickerMeta]);
+
+  const isOfflineReady = (track: UnifiedTrack) => downloadedKeys.has(track.canonicalKey);
+  const filterTracks = (tracks: UnifiedTrack[]) =>
+    offlineOnly ? tracks.filter(isOfflineReady) : tracks;
+
+  const visibleFavorites = filterTracks(favorites);
+  const visibleRecent = filterTracks(recentTracks);
+
+  const openImportModal = () => {
+    setImportError(null);
+    setImportModalVisible(true);
+  };
+
+  const submitImportModal = async () => {
+    const trimmed = importInput.trim();
+    if (!trimmed) {
+      setImportError('请粘贴网易云、QQ音乐或酷我歌单链接或歌单 ID');
+      return;
+    }
+    setImporting(true);
+    setImportError(null);
+    try {
+      const { playlist } = await importAndSavePlaylist(trimmed, {
+        platform: importPlatform,
+        customName: importCustomName,
+      });
+      setImportModalVisible(false);
+      setImportInput('');
+      setImportCustomName('');
+      setSection('playlists');
+      setExpandedPlaylistId(playlist.id);
+      Alert.alert('导入成功', `已导入歌单「${playlist.name}」，共 ${playlist.tracks.length} 首歌曲`);
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : '导入失败，请检查链接或歌单公开权限');
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const openCreatePlaylist = () => {
+    setPlaylistModalMode('create');
+    setPlaylistModalTargetId(null);
+    setPlaylistName('');
+    setPlaylistModalVisible(true);
+  };
+
+  const openRenamePlaylist = (id: string, name: string) => {
+    setPlaylistModalMode('rename');
+    setPlaylistModalTargetId(id);
+    setPlaylistName(name);
+    setPlaylistModalVisible(true);
+  };
+
+  const submitPlaylistModal = () => {
+    const name = playlistName.trim();
+    if (!name) return;
+    if (playlistModalMode === 'create') {
+      const playlist = createPlaylist(name);
+      setExpandedPlaylistId(playlist.id);
+    } else if (playlistModalTargetId) {
+      renamePlaylist(playlistModalTargetId, name);
+    }
+    setPlaylistModalVisible(false);
+  };
+
+  const confirmDeletePlaylist = (id: string, name: string) => {
+    Alert.alert('删除歌单', `确定删除「${name}」吗？`, [
+      { text: '取消', style: 'cancel' },
+      {
+        text: '删除',
+        style: 'destructive',
+        onPress: () => {
+          deletePlaylist(id);
+          if (expandedPlaylistId === id) setExpandedPlaylistId(null);
+        },
+      },
+    ]);
+  };
+
+  const handleFavoriteAllPlaylist = (name: string, tracks: UnifiedTrack[]) => {
+    if (tracks.length === 0) return;
+    const added = addFavorites(tracks);
+    if (added > 0) {
+      useSyncStore.getState().markDirty(`favorites:${Date.now()}`);
+      Alert.alert('已全部喜欢', `已将「${name}」中 ${added} 首新歌曲加入「我喜欢的音乐」`);
+    } else {
+      Alert.alert('已全部喜欢', `「${name}」里的歌曲都已经在「我喜欢的音乐」中了`);
+    }
+  };
+
+  const renderTrackList = (tracks: UnifiedTrack[], listKey: string) => {
+    const limit = visibleLimits[listKey] ?? 30;
+    const shown = tracks.slice(0, limit);
+    const remaining = tracks.length - shown.length;
+    return (
+      <View style={styles.listGroup}>
+        <View style={[styles.listCard, { backgroundColor: colors.bgCell, borderColor: colors.separator }]}>
+          {shown.map((track, idx) => (
+            <TrackRow
+              key={`${track.canonicalKey}_${track.primaryBinding.sourceTrackId}_${idx}`}
+              track={track}
+              showSourceBadge={false}
+              onPress={() => playTrack(track, tracks)}
+              isFavorite={favoriteKeySet.has(track.canonicalKey)}
+              onToggleFavorite={() => toggleFavorite(track)}
+              downloadStatus={downloadStatusMap.get(track.canonicalKey)}
+              onDownload={() => {
+                getDownloadManager().enqueue(track);
+              }}
+            />
+          ))}
+        </View>
+        {remaining > 0 ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`加载更多歌曲，剩余 ${remaining} 首`}
+            onPress={() =>
+              setVisibleLimits((prev) => ({
+                ...prev,
+                [listKey]: (prev[listKey] ?? 30) + 50,
+              }))
+            }
+            style={[styles.loadMoreButton, { backgroundColor: colors.fillSecondary }]}
+          >
+            <Text allowFontScaling style={[styles.loadMoreText, { color: colors.accentText }]}>
+              加载更多（剩余 {remaining} 首）
+            </Text>
+          </Pressable>
+        ) : null}
+      </View>
+    );
+  };
+
+  const showFavorites = section === 'all' || section === 'favorites';
+  const showPlaylists = section === 'all' || section === 'playlists';
+  const showDownloads = section === 'all' || section === 'downloads';
+  const showRecent = section === 'all' || section === 'recent';
+
+  const visiblePlaylists = playlists
+    .map((playlist) => ({
+      ...playlist,
+      tracks: filterTracks(playlist.tracks),
+    }))
+    .filter((playlist) => (offlineOnly ? playlist.tracks.length > 0 : true));
+
+  const collectTrackCovers = (tracks: UnifiedTrack[], limit = 8): string[] => {
+    const out: string[] = [];
+    for (const track of tracks) {
+      const url = track.meta.coverUrl?.trim();
+      if (!url || out.includes(url)) continue;
+      out.push(url);
+      if (out.length >= limit) break;
+    }
+    return out;
+  };
+
+  const favoritesCoverCandidates = useMemo(
+    () => collectTrackCovers(favorites),
+    [favorites],
+  );
+  const playlistsCoverCandidates = useMemo(() => {
+    const out: string[] = [];
+    for (const playlist of playlists) {
+      const cover = playlist.coverUrl?.trim();
+      if (cover && !out.includes(cover)) out.push(cover);
+      for (const track of playlist.tracks) {
+        const url = track.meta.coverUrl?.trim();
+        if (url && !out.includes(url)) out.push(url);
+        if (out.length >= 8) return out;
+      }
+    }
+    return out;
+  }, [playlists]);
+  const recentCoverCandidates = useMemo(
+    () => collectTrackCovers(recentTracks),
+    [recentTracks],
+  );
+  const downloadCoverCandidates = useMemo(() => {
+    const out: string[] = [];
+    for (const record of downloadRecords) {
+      for (const uri of getDownloadCovers(record)) {
+        if (!out.includes(uri)) {
+          out.push(uri);
+          if (out.length >= 8) return out;
+        }
+      }
+    }
+    return out;
+  }, [downloadRecords, libraryCoverMap]);
+
+  const handleSelectSection = (next: SectionKey) => {
+    setSection(next);
+    if (next === 'favorites') setFavoritesExpanded(true);
+    if (next === 'recent') setRecentExpanded(true);
+  };
+
+  return (
+    <SafeAreaView style={[styles.safe, { backgroundColor: colors.bgGrouped }]} edges={['top']}>
+      <ScrollView
+        contentContainerStyle={[
+          styles.content,
+          isDesktop && {
+            paddingHorizontal: contentPadding,
+            paddingTop: spacing.xl,
+            paddingBottom: spacing.xxxl,
+            alignItems: 'center',
+          },
+        ]}
+        showsVerticalScrollIndicator={false}
+      >
+        <View style={[styles.pageWrap, isDesktop && { width: innerDesktopWidth }]}>
+        <View style={[styles.titleRow, isDesktop && styles.titleRowDesktop]}>
+          <Text
+            allowFontScaling
+            accessibilityRole="header"
+            style={[styles.largeTitle, { color: colors.label }]}
+          >
+            音乐库
+          </Text>
+          <View style={styles.titleActions}>
+            {isDesktop ? (
+              <>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="导入歌单"
+                  onPress={() => {
+                    setImportError(null);
+                    setImportModalVisible(true);
+                  }}
+                  style={[styles.offlineChip, { backgroundColor: colors.fillSecondary }]}
+                >
+                  <Ionicons name="cloud-download-outline" size={15} color={colors.accentText} />
+                  <Text allowFontScaling style={[styles.offlineChipText, { color: colors.label }]}>
+                    导入歌单
+                  </Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="新建歌单"
+                  onPress={() => {
+                    setPlaylistModalMode('create');
+                    setPlaylistModalTargetId(null);
+                    setPlaylistName('');
+                    setPlaylistModalVisible(true);
+                  }}
+                  style={[styles.offlineChip, { backgroundColor: colors.fillSecondary }]}
+                >
+                  <Ionicons name="add" size={16} color={colors.accentText} />
+                  <Text allowFontScaling style={[styles.offlineChipText, { color: colors.label }]}>
+                    新建歌单
+                  </Text>
+                </Pressable>
+              </>
+            ) : null}
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="仅显示离线歌曲"
+              onPress={() => setOfflineOnly((v) => !v)}
+              style={[
+                styles.offlineChip,
+                {
+                  backgroundColor: offlineOnly ? colors.accentFill : colors.fillSecondary,
+                },
+              ]}
+            >
+              <Ionicons
+                name="cloud-offline-outline"
+                size={15}
+                color={offlineOnly ? colors.onAccent : colors.label}
+              />
+              <Text
+                allowFontScaling
+                style={[
+                  styles.offlineChipText,
+                  { color: offlineOnly ? colors.onAccent : colors.label },
+                ]}
+              >
+                仅离线
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+
+        {isDesktop && section === 'all' ? (
+          <View style={styles.desktopStatsGrid}>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => handleSelectSection('favorites')}
+              style={[
+                styles.desktopStatCard,
+                { backgroundColor: colors.bgCell, borderColor: colors.separator },
+              ]}
+            >
+              <CoverImage
+                uri={favoritesCoverUrl ?? favoritesCoverCandidates[0]}
+                fallbackUris={favoritesCoverCandidates}
+                style={styles.desktopStatCover}
+                fallbackStyle={styles.desktopStatIcon}
+                fallbackIcon="heart"
+                fallbackIconSize={24}
+                fallbackIconColor={colors.accentFill}
+              />
+              <View style={styles.desktopStatText}>
+                <Text style={[styles.desktopStatTitle, { color: colors.label }]}>我喜欢的音乐</Text>
+                <Text style={[styles.desktopStatSub, { color: colors.label2 }]}>{favorites.length} 首歌曲</Text>
+              </View>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => handleSelectSection('playlists')}
+              style={[
+                styles.desktopStatCard,
+                { backgroundColor: colors.bgCell, borderColor: colors.separator },
+              ]}
+            >
+              <CoverImage
+                uri={playlistsCoverCandidates[0]}
+                fallbackUris={playlistsCoverCandidates.slice(1)}
+                style={styles.desktopStatCover}
+                fallbackStyle={styles.desktopStatIcon}
+                fallbackIcon="albums"
+                fallbackIconSize={24}
+                fallbackIconColor={colors.accentText}
+              />
+              <View style={styles.desktopStatText}>
+                <Text style={[styles.desktopStatTitle, { color: colors.label }]}>我的歌单</Text>
+                <Text style={[styles.desktopStatSub, { color: colors.label2 }]}>{playlists.length} 个歌单</Text>
+              </View>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => handleSelectSection('recent')}
+              style={[
+                styles.desktopStatCard,
+                { backgroundColor: colors.bgCell, borderColor: colors.separator },
+              ]}
+            >
+              <CoverImage
+                uri={recentCoverCandidates[0]}
+                fallbackUris={recentCoverCandidates.slice(1)}
+                style={styles.desktopStatCover}
+                fallbackStyle={styles.desktopStatIcon}
+                fallbackIcon="time"
+                fallbackIconSize={24}
+                fallbackIconColor={colors.accentText}
+              />
+              <View style={styles.desktopStatText}>
+                <Text style={[styles.desktopStatTitle, { color: colors.label }]}>最近播放</Text>
+                <Text style={[styles.desktopStatSub, { color: colors.label2 }]}>{recentTracks.length} 首记录</Text>
+              </View>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => handleSelectSection('downloads')}
+              style={[
+                styles.desktopStatCard,
+                { backgroundColor: colors.bgCell, borderColor: colors.separator },
+              ]}
+            >
+              <CoverImage
+                uri={downloadCoverCandidates[0]}
+                fallbackUris={downloadCoverCandidates.slice(1)}
+                style={styles.desktopStatCover}
+                fallbackStyle={styles.desktopStatIcon}
+                fallbackIcon="download"
+                fallbackIconSize={24}
+                fallbackIconColor={colors.accentText}
+              />
+              <View style={styles.desktopStatText}>
+                <Text style={[styles.desktopStatTitle, { color: colors.label }]}>本地下载</Text>
+                <Text style={[styles.desktopStatSub, { color: colors.label2 }]}>{downloadedKeys.size} 首已离线</Text>
+              </View>
+            </Pressable>
+          </View>
+        ) : null}
+
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={styles.sectionRow}
+        >
+          {SECTIONS.map((item) => {
+            const active = section === item.key;
+            return (
+              <Pressable
+                key={item.key}
+                accessibilityRole="button"
+                accessibilityLabel={item.label}
+                onPress={() => handleSelectSection(item.key)}
+                style={[
+                  styles.sectionChip,
+                  {
+                    backgroundColor: active ? colors.accentFill : colors.bgCell,
+                    borderColor: active ? colors.accentFill : colors.separator,
+                  },
+                ]}
+              >
+                <Text
+                  allowFontScaling
+                  style={[
+                    styles.sectionChipText,
+                    { color: active ? colors.onAccent : colors.label },
+                  ]}
+                >
+                  {item.label}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </ScrollView>
+
+        {showFavorites ? (
+          <View style={styles.section}>
+            <View style={styles.sectionHeader}>
+              <Text allowFontScaling style={[styles.sectionTitle, { color: colors.label }]}>
+                我喜欢的音乐
+              </Text>
+              <Text allowFontScaling style={[styles.sectionCount, { color: colors.label2 }]}>
+                {visibleFavorites.length} 首
+              </Text>
+            </View>
+            {visibleFavorites.length === 0 ? (
+              <GlassSurface style={styles.emptyCard} borderRadius={radii.lg}>
+                <Ionicons name="heart-outline" size={24} color={colors.label2} />
+                <Text allowFontScaling style={[styles.emptyText, { color: colors.label2 }]}>
+                  {offlineOnly ? '暂无已离线下载的喜欢歌曲' : '还没有喜欢的歌曲，去发现页或歌单点亮红心吧'}
+                </Text>
+              </GlassSurface>
+            ) : (
+              (() => {
+                const expanded = favoritesExpanded;
+                const visibleFavCovers = collectTrackCovers(visibleFavorites);
+                const firstFavCover =
+                  favoritesCoverUrl ?? visibleFavCovers[0] ?? favoritesCoverCandidates[0];
+                return (
+                  <GlassSurface style={styles.playlistCard} borderRadius={radii.lg}>
+                    <View style={styles.playlistHeader}>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel="设置我喜欢的音乐封面"
+                        onPress={() => {
+                          if (favorites.some((t) => Boolean(t.meta.coverUrl))) {
+                            setCoverPickerTarget({ kind: 'favorites' });
+                          }
+                        }}
+                        style={styles.coverThumbPress}
+                      >
+                        <CoverImage
+                          uri={firstFavCover}
+                          fallbackUris={[...visibleFavCovers, ...favoritesCoverCandidates]}
+                          style={styles.playlistCover}
+                          fallbackIcon="heart"
+                          fallbackIconSize={20}
+                          fallbackIconColor={colors.accentText}
+                        />
+                      </Pressable>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={`我喜欢的音乐，${visibleFavorites.length} 首`}
+                        onPress={() => setFavoritesExpanded((v) => !v)}
+                        style={styles.playlistMain}
+                      >
+                        <View style={styles.playlistText}>
+                          <Text
+                            allowFontScaling
+                            numberOfLines={1}
+                            style={[styles.playlistName, { color: colors.label }]}
+                          >
+                            我喜欢的音乐
+                          </Text>
+                          <Text allowFontScaling style={[styles.playlistMeta, { color: colors.label2 }]}>
+                            {visibleFavorites.length} 首歌曲 · {expanded ? '点击收起' : '点击展开'}
+                          </Text>
+                        </View>
+                        <Ionicons
+                          name={expanded ? 'chevron-up' : 'chevron-down'}
+                          size={18}
+                          color={colors.label3}
+                        />
+                      </Pressable>
+                    </View>
+                    {expanded ? (
+                      <View style={styles.playlistBody}>
+                        <View style={styles.playlistQuickActions}>
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel="播放全部我喜欢的音乐"
+                            onPress={() => playTrack(visibleFavorites[0], visibleFavorites)}
+                            style={[
+                              styles.playlistActionBtn,
+                              { backgroundColor: colors.accentFill },
+                            ]}
+                          >
+                            <Ionicons name="play" size={16} color={colors.onAccent} />
+                            <Text
+                              allowFontScaling
+                              style={[styles.playlistActionText, { color: colors.onAccent }]}
+                            >
+                              播放全部
+                            </Text>
+                          </Pressable>
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel="设置我喜欢的音乐封面"
+                            onPress={() => setCoverPickerTarget({ kind: 'favorites' })}
+                            style={[
+                              styles.playlistActionBtn,
+                              { backgroundColor: colors.fillSecondary },
+                            ]}
+                          >
+                            <Ionicons name="image-outline" size={16} color={colors.label} />
+                            <Text
+                              allowFontScaling
+                              style={[styles.playlistActionText, { color: colors.label }]}
+                            >
+                              设封面
+                            </Text>
+                          </Pressable>
+                        </View>
+                        {renderTrackList(visibleFavorites, 'favorites')}
+                      </View>
+                    ) : null}
+                  </GlassSurface>
+                );
+              })()
+            )}
+          </View>
+        ) : null}
+
+        {showPlaylists ? (
+          <View style={styles.section}>
+            <View style={styles.sectionHeader}>
+              <Text allowFontScaling style={[styles.sectionTitle, { color: colors.label }]}>
+                我的歌单
+              </Text>
+              <View style={styles.sectionHeaderActions}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="导入外部歌单"
+                  onPress={openImportModal}
+                  style={styles.headerAction}
+                >
+                  <Ionicons name="cloud-download-outline" size={18} color={colors.accentText} />
+                  <Text allowFontScaling style={[styles.headerActionText, { color: colors.accentText }]}>
+                    导入
+                  </Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="新建歌单"
+                  onPress={openCreatePlaylist}
+                  style={styles.headerAction}
+                >
+                  <Ionicons name="add-circle-outline" size={18} color={colors.accentText} />
+                  <Text allowFontScaling style={[styles.headerActionText, { color: colors.accentText }]}>
+                    新建
+                  </Text>
+                </Pressable>
+              </View>
+            </View>
+            {visiblePlaylists.length === 0 ? (
+              <GlassSurface style={styles.emptyCard} borderRadius={radii.lg}>
+                <Ionicons name="albums-outline" size={24} color={colors.label2} />
+                <Text allowFontScaling style={[styles.emptyText, { color: colors.label2 }]}>
+                  还没有歌单，可点击「导入」同步网易云 / QQ音乐歌单，或点击「新建」
+                </Text>
+              </GlassSurface>
+            ) : (
+              visiblePlaylists.map((playlist) => {
+                const expanded = expandedPlaylistId === playlist.id;
+                const trackCovers = collectTrackCovers(playlist.tracks);
+                const displayCover = playlist.coverUrl ?? trackCovers[0];
+                return (
+                  <GlassSurface
+                    key={playlist.id}
+                    style={styles.playlistCard}
+                    borderRadius={radii.lg}
+                  >
+                    <View style={styles.playlistHeader}>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={`设置 ${playlist.name} 歌单封面`}
+                        onPress={() => {
+                          if (playlist.tracks.some((t) => Boolean(t.meta.coverUrl))) {
+                            setCoverPickerTarget({ kind: 'playlist', id: playlist.id });
+                          }
+                        }}
+                        style={styles.coverThumbPress}
+                      >
+                        <CoverImage
+                          uri={displayCover}
+                          fallbackUris={trackCovers}
+                          style={styles.playlistCover}
+                          fallbackIcon="albums-outline"
+                          fallbackIconSize={20}
+                          fallbackIconColor={colors.accentText}
+                        />
+                      </Pressable>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={`${playlist.name}，${playlist.tracks.length} 首`}
+                        onPress={() =>
+                          setExpandedPlaylistId(expanded ? null : playlist.id)
+                        }
+                        style={styles.playlistMain}
+                      >
+                        <View style={styles.playlistText}>
+                          <Text
+                            allowFontScaling
+                            numberOfLines={1}
+                            style={[styles.playlistName, { color: colors.label }]}
+                          >
+                            {playlist.name}
+                          </Text>
+                          <Text allowFontScaling style={[styles.playlistMeta, { color: colors.label2 }]}>
+                            {playlist.tracks.length} 首歌曲
+                          </Text>
+                        </View>
+                        <Ionicons
+                          name={expanded ? 'chevron-up' : 'chevron-down'}
+                          size={18}
+                          color={colors.label3}
+                        />
+                      </Pressable>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel="重命名歌单"
+                        onPress={() => openRenamePlaylist(playlist.id, playlist.name)}
+                        style={styles.iconButton}
+                      >
+                        <Ionicons name="pencil-outline" size={19} color={colors.label2} />
+                      </Pressable>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel="删除歌单"
+                        onPress={() => confirmDeletePlaylist(playlist.id, playlist.name)}
+                        style={styles.iconButton}
+                      >
+                        <Ionicons name="trash-outline" size={19} color={colors.danger} />
+                      </Pressable>
+                    </View>
+                    {expanded ? (
+                      <View style={styles.playlistBody}>
+                        {playlist.tracks.length > 0 ? (
+                          <View style={styles.playlistQuickActions}>
+                            <Pressable
+                              accessibilityRole="button"
+                              accessibilityLabel={`播放全部 ${playlist.name}`}
+                              onPress={() => playTrack(playlist.tracks[0], playlist.tracks)}
+                              style={[
+                                styles.playlistActionBtn,
+                                { backgroundColor: colors.accentFill },
+                              ]}
+                            >
+                              <Ionicons name="play" size={16} color={colors.onAccent} />
+                              <Text
+                                allowFontScaling
+                                style={[styles.playlistActionText, { color: colors.onAccent }]}
+                              >
+                                播放全部
+                              </Text>
+                            </Pressable>
+                            <Pressable
+                              accessibilityRole="button"
+                              accessibilityLabel={`全部喜欢 ${playlist.name}`}
+                              onPress={() =>
+                                handleFavoriteAllPlaylist(playlist.name, playlist.tracks)
+                              }
+                              style={[
+                                styles.playlistActionBtn,
+                                { backgroundColor: colors.fillSecondary },
+                              ]}
+                            >
+                              <Ionicons name="heart" size={16} color={colors.accentText} />
+                              <Text
+                                allowFontScaling
+                                style={[styles.playlistActionText, { color: colors.label }]}
+                              >
+                                全部喜欢
+                              </Text>
+                            </Pressable>
+                            <Pressable
+                              accessibilityRole="button"
+                              accessibilityLabel={`设置 ${playlist.name} 封面`}
+                              onPress={() =>
+                                setCoverPickerTarget({ kind: 'playlist', id: playlist.id })
+                              }
+                              style={[
+                                styles.playlistActionBtn,
+                                { backgroundColor: colors.fillSecondary },
+                              ]}
+                            >
+                              <Ionicons name="image-outline" size={16} color={colors.label} />
+                              <Text
+                                allowFontScaling
+                                style={[styles.playlistActionText, { color: colors.label }]}
+                              >
+                                设封面
+                              </Text>
+                            </Pressable>
+                          </View>
+                        ) : null}
+                        {playlist.tracks.length > 0 ? (
+                          renderTrackList(playlist.tracks, `pl:${playlist.id}`)
+                        ) : (
+                          <Text allowFontScaling style={[styles.playlistEmpty, { color: colors.label2 }]}>
+                            歌单还没有歌曲
+                          </Text>
+                        )}
+                        {currentTrack ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            onPress={() => addTrackToPlaylist(playlist.id, currentTrack)}
+                            style={[styles.addCurrentButton, { backgroundColor: colors.fillSecondary }]}
+                          >
+                            <Ionicons name="add" size={16} color={colors.accentText} />
+                            <Text allowFontScaling style={[styles.addCurrentText, { color: colors.accentText }]}>
+                              添加正在播放：{currentTrack.meta.title}
+                            </Text>
+                          </Pressable>
+                        ) : null}
+                        {playlist.tracks.length > 0 ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            onPress={() =>
+                              removeTrackFromPlaylist(
+                                playlist.id,
+                                playlist.tracks[playlist.tracks.length - 1].canonicalKey,
+                              )
+                            }
+                            style={styles.removeLastButton}
+                          >
+                            <Text allowFontScaling style={[styles.removeLastText, { color: colors.label2 }]}>
+                              移除最后一首
+                            </Text>
+                          </Pressable>
+                        ) : null}
+                      </View>
+                    ) : null}
+                  </GlassSurface>
+                );
+              })
+            )}
+          </View>
+        ) : null}
+
+        {showDownloads ? (
+          <View style={styles.section}>
+            <View style={styles.sectionHeader}>
+              <Text allowFontScaling style={[styles.sectionTitle, { color: colors.label }]}>
+                本地下载
+              </Text>
+              {downloadRecords.some((r) => r.status === 'completed') ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="清理已完成下载"
+                  onPress={() => void getDownloadManager().clearCompleted()}
+                  style={styles.headerAction}
+                >
+                  <Text allowFontScaling style={[styles.headerActionText, { color: colors.accentText }]}>
+                    清理已完成
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
+            {downloadRecords.length === 0 ? (
+              <GlassSurface style={styles.emptyCard} borderRadius={radii.lg}>
+                <Ionicons name="download-outline" size={24} color={colors.label2} />
+                <Text allowFontScaling style={[styles.emptyText, { color: colors.label2 }]}>
+                  还没有本地下载，在歌曲列表点击下载按钮即可离线收听
+                </Text>
+              </GlassSurface>
+            ) : (
+              <View style={[styles.listCard, { backgroundColor: colors.bgCell, borderColor: colors.separator }]}>
+                {downloadRecords.map((record) => {
+                  const completed = record.status === 'completed';
+                  const failed = record.status === 'failed';
+                  const active = record.status === 'downloading' || record.status === 'queued';
+                  const statusText = completed
+                    ? `已完成 · ${record.quality === 'unknown' ? '自动' : record.quality.toUpperCase()}`
+                    : failed
+                      ? `下载失败${record.error ? `：${record.error}` : ''}`
+                      : active
+                        ? `下载中 ${Math.round(record.progress * 100)}%`
+                        : record.status === 'cancelled'
+                          ? '已取消'
+                          : '排队中';
+                  const recordCovers = getDownloadCovers(record);
+                  return (
+                    <View
+                      key={record.canonicalKey}
+                      style={[styles.downloadRow, { borderBottomColor: colors.separator }]}
+                    >
+                      <FeedbackPressable
+                        accessibilityRole="button"
+                        accessibilityLabel={`播放 ${record.title}`}
+                        onPress={() => {
+                          if (completed) {
+                            playTrack(
+                              trackFromDownloadRecord(
+                                record,
+                                record.coverUrl ?? libraryCoverMap.get(record.canonicalKey),
+                              ),
+                            );
+                          }
+                        }}
+                        style={styles.downloadMain}
+                      >
+                        <View style={[styles.downloadCover, { backgroundColor: colors.fillSecondary }]}>
+                          <CoverImage
+                            uri={recordCovers[0]}
+                            fallbackUris={recordCovers.slice(1)}
+                            style={styles.downloadCoverImg}
+                            fallbackIcon="musical-note"
+                            fallbackIconSize={20}
+                            fallbackIconColor={colors.label2}
+                          />
+                          {currentTrack?.canonicalKey === record.canonicalKey ? (
+                            <PlayingSpectrum playing={isPlaying} borderRadius={radii.sm} />
+                          ) : null}
+                        </View>
+                        <View style={styles.downloadText}>
+                          <Text
+                            allowFontScaling
+                            numberOfLines={1}
+                            style={[
+                              styles.downloadTitle,
+                              {
+                                color:
+                                  currentTrack?.canonicalKey === record.canonicalKey
+                                    ? colors.accentText
+                                    : colors.label,
+                              },
+                            ]}
+                          >
+                            {record.title}
+                          </Text>
+                          <Text
+                            allowFontScaling
+                            numberOfLines={1}
+                            style={[styles.downloadMeta, { color: failed ? colors.danger : colors.label2 }]}
+                          >
+                            {record.artists.join(' / ')} · {statusText}
+                          </Text>
+                          {active ? (
+                            <View style={[styles.progressTrack, { backgroundColor: colors.separator }]}>
+                              <View
+                                style={[
+                                  styles.progressFill,
+                                  {
+                                    backgroundColor: colors.accentFill,
+                                    width: `${Math.round(record.progress * 100)}%` as `${number}%`,
+                                  },
+                                ]}
+                              />
+                            </View>
+                          ) : null}
+                        </View>
+                      </FeedbackPressable>
+                      <View style={styles.downloadActions}>
+                        {failed ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel="重试下载"
+                            onPress={() => void getDownloadManager().retry(record.canonicalKey)}
+                            style={styles.iconButton}
+                          >
+                            <Ionicons name="refresh-outline" size={20} color={colors.accentText} />
+                          </Pressable>
+                        ) : null}
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel="删除下载"
+                          onPress={() => void getDownloadManager().deleteDownload(record.canonicalKey)}
+                          style={styles.iconButton}
+                        >
+                          <Ionicons name="trash-outline" size={20} color={colors.label2} />
+                        </Pressable>
+                      </View>
+                    </View>
+                  );
+                })}
+              </View>
+            )}
+          </View>
+        ) : null}
+
+        {showRecent ? (
+          <View style={styles.section}>
+            <View style={styles.sectionHeader}>
+              <Text allowFontScaling style={[styles.sectionTitle, { color: colors.label }]}>
+                最近播放
+              </Text>
+              <Text allowFontScaling style={[styles.sectionCount, { color: colors.label2 }]}>
+                {visibleRecent.length} 首
+              </Text>
+            </View>
+            {visibleRecent.length === 0 ? (
+              <GlassSurface style={styles.emptyCard} borderRadius={radii.lg}>
+                <Ionicons name="time-outline" size={24} color={colors.label2} />
+                <Text allowFontScaling style={[styles.emptyText, { color: colors.label2 }]}>
+                  {offlineOnly ? '暂无已离线下载的最近播放' : '还没有播放记录'}
+                </Text>
+              </GlassSurface>
+            ) : (
+              (() => {
+                const expanded = recentExpanded;
+                const visibleRecentCovers = collectTrackCovers(visibleRecent);
+                const firstRecentCover = visibleRecentCovers[0] ?? recentCoverCandidates[0];
+                return (
+                  <GlassSurface style={styles.playlistCard} borderRadius={radii.lg}>
+                    <View style={styles.playlistHeader}>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={`最近播放，${visibleRecent.length} 首`}
+                        onPress={() => setRecentExpanded((v) => !v)}
+                        style={styles.playlistMain}
+                      >
+                        <CoverImage
+                          uri={firstRecentCover}
+                          fallbackUris={[...visibleRecentCovers, ...recentCoverCandidates]}
+                          style={styles.playlistCover}
+                          fallbackIcon="time-outline"
+                          fallbackIconSize={20}
+                          fallbackIconColor={colors.accentText}
+                        />
+                        <View style={styles.playlistText}>
+                          <Text
+                            allowFontScaling
+                            numberOfLines={1}
+                            style={[styles.playlistName, { color: colors.label }]}
+                          >
+                            最近播放
+                          </Text>
+                          <Text allowFontScaling style={[styles.playlistMeta, { color: colors.label2 }]}>
+                            {visibleRecent.length} 首歌曲 · {expanded ? '点击收起' : '点击展开'}
+                          </Text>
+                        </View>
+                        <Ionicons
+                          name={expanded ? 'chevron-up' : 'chevron-down'}
+                          size={18}
+                          color={colors.label3}
+                        />
+                      </Pressable>
+                    </View>
+                    {expanded ? (
+                      <View style={styles.playlistBody}>
+                        {renderTrackList(visibleRecent, 'recent')}
+                      </View>
+                    ) : null}
+                  </GlassSurface>
+                );
+              })()
+            )}
+          </View>
+        ) : null}
+        </View>
+      </ScrollView>
+
+      <Modal
+        visible={coverPickerMeta !== null}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setCoverPickerTarget(null)}
+      >
+        <View style={styles.modalRoot}>
+          <Pressable
+            style={[styles.modalBackdrop, { backgroundColor: colors.scrim }]}
+            onPress={() => setCoverPickerTarget(null)}
+          />
+          <View
+            style={[
+              styles.modalCard,
+              styles.coverPickerCard,
+              {
+                backgroundColor: colors.bgElevated,
+                borderColor: colors.separator,
+                shadowColor: colors.shadow,
+              },
+            ]}
+          >
+            <Text allowFontScaling style={[styles.modalTitle, { color: colors.label }]}>
+              选择封面
+            </Text>
+            <Text allowFontScaling style={[styles.importHint, { color: colors.label2 }]}>
+              点击下方任意歌曲，即可使用该歌曲的专辑封面作为「{coverPickerMeta?.title}」的封面
+            </Text>
+            {coverCandidateTracks.length === 0 ? (
+              <Text allowFontScaling style={[styles.emptyText, { color: colors.label2 }]}>
+                当前列表暂无带封面的歌曲
+              </Text>
+            ) : (
+              <ScrollView
+                style={styles.coverPickerList}
+                showsVerticalScrollIndicator={false}
+              >
+                {coverCandidateTracks.slice(0, 80).map((track, idx) => {
+                  const selected = coverPickerMeta?.currentCoverUrl === track.meta.coverUrl;
+                  return (
+                    <Pressable
+                      key={`${track.canonicalKey}_${idx}`}
+                      accessibilityRole="button"
+                      onPress={() => {
+                        if (coverPickerTarget?.kind === 'favorites') {
+                          setFavoritesCover(track.meta.coverUrl);
+                          useSyncStore.getState().markDirty('favorites:cover');
+                        } else if (coverPickerTarget?.kind === 'playlist') {
+                          setPlaylistCover(coverPickerTarget.id, track.meta.coverUrl);
+                          useSyncStore.getState().markDirty(`playlist:${coverPickerTarget.id}`);
+                        }
+                        setCoverPickerTarget(null);
+                      }}
+                      style={[
+                        styles.coverPickerRow,
+                        { borderBottomColor: colors.separator },
+                      ]}
+                    >
+                      <CoverImage
+                        uri={track.meta.coverUrl}
+                        style={styles.coverPickerThumb}
+                      />
+                      <View style={styles.coverPickerInfo}>
+                        <Text
+                          allowFontScaling
+                          numberOfLines={1}
+                          style={[styles.coverPickerTitle, { color: colors.label }]}
+                        >
+                          {track.meta.title}
+                        </Text>
+                        <Text
+                          allowFontScaling
+                          numberOfLines={1}
+                          style={[styles.coverPickerSub, { color: colors.label2 }]}
+                        >
+                          {track.meta.artists.join(' / ')}
+                        </Text>
+                      </View>
+                      {selected ? (
+                        <Ionicons name="checkmark-circle" size={20} color={colors.accentText} />
+                      ) : null}
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
+            )}
+            <View style={styles.modalActions}>
+              {coverPickerMeta?.currentCoverUrl ? (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => {
+                    if (coverPickerTarget?.kind === 'favorites') {
+                      setFavoritesCover(undefined);
+                      useSyncStore.getState().markDirty('favorites:cover');
+                    } else if (coverPickerTarget?.kind === 'playlist') {
+                      setPlaylistCover(coverPickerTarget.id, undefined);
+                      useSyncStore.getState().markDirty(`playlist:${coverPickerTarget.id}`);
+                    }
+                    setCoverPickerTarget(null);
+                  }}
+                  style={[styles.modalButton, { backgroundColor: colors.fillSecondary }]}
+                >
+                  <Text allowFontScaling style={[styles.modalButtonText, { color: colors.label }]}>
+                    恢复默认
+                  </Text>
+                </Pressable>
+              ) : null}
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setCoverPickerTarget(null)}
+                style={[styles.modalButton, { backgroundColor: colors.accentFill }]}
+              >
+                <Text allowFontScaling style={[styles.modalButtonText, { color: colors.onAccent }]}>
+                  完成
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      <Modal
+        visible={importModalVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => {
+          if (!importing) setImportModalVisible(false);
+        }}
+      >
+        <View style={styles.modalRoot}>
+          <Pressable
+            style={[styles.modalBackdrop, { backgroundColor: colors.scrim }]}
+            onPress={() => {
+              if (!importing) setImportModalVisible(false);
+            }}
+          />
+          <View
+            style={[
+              styles.modalCard,
+              {
+                backgroundColor: colors.bgElevated,
+                borderColor: colors.separator,
+                shadowColor: colors.shadow,
+              },
+            ]}
+          >
+            <Text allowFontScaling style={[styles.modalTitle, { color: colors.label }]}>
+              导入外部歌单
+            </Text>
+            <View style={styles.platformRow}>
+              {IMPORT_PLATFORMS.map((item) => {
+                const active = importPlatform === item.key;
+                return (
+                  <Pressable
+                    key={item.key}
+                    accessibilityRole="button"
+                    accessibilityLabel={item.label}
+                    disabled={importing}
+                    onPress={() => setImportPlatform(item.key)}
+                    style={[
+                      styles.platformChip,
+                      {
+                        backgroundColor: active ? colors.accentFill : colors.fillSecondary,
+                      },
+                    ]}
+                  >
+                    <Text
+                      allowFontScaling
+                      style={[
+                        styles.platformChipText,
+                        { color: active ? colors.onAccent : colors.label },
+                      ]}
+                    >
+                      {item.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+            <TextInput
+              accessibilityLabel="歌单链接或 ID"
+              value={importInput}
+              onChangeText={(text) => {
+                setImportInput(text);
+                if (importError) setImportError(null);
+              }}
+              placeholder="粘贴网易云 / QQ音乐 / 酷我歌单分享链接或纯数字 ID"
+              placeholderTextColor={colors.label2}
+              multiline
+              numberOfLines={3}
+              editable={!importing}
+              style={[
+                styles.importTextArea,
+                { color: colors.label, backgroundColor: colors.fillSecondary },
+              ]}
+              allowFontScaling
+            />
+            <TextInput
+              accessibilityLabel="自定义歌单名称（可选）"
+              value={importCustomName}
+              onChangeText={setImportCustomName}
+              placeholder="自定义歌单名称（留空使用原歌单名）"
+              placeholderTextColor={colors.label2}
+              editable={!importing}
+              style={[
+                styles.modalInput,
+                { color: colors.label, backgroundColor: colors.fillSecondary },
+              ]}
+              allowFontScaling
+            />
+            <Text allowFontScaling style={[styles.importHint, { color: colors.label2 }]}>
+              在音乐 App 中打开公开歌单 → 分享 → 复制链接，粘贴到上方即可一键导入。
+            </Text>
+            {importError ? (
+              <Text allowFontScaling style={[styles.importError, { color: colors.danger }]}>
+                {importError}
+              </Text>
+            ) : null}
+            <View style={styles.modalActions}>
+              <Pressable
+                accessibilityRole="button"
+                disabled={importing}
+                onPress={() => setImportModalVisible(false)}
+                style={[styles.modalButton, { backgroundColor: colors.fillSecondary }]}
+              >
+                <Text allowFontScaling style={[styles.modalButtonText, { color: colors.label }]}>
+                  取消
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                disabled={importing}
+                onPress={() => void submitImportModal()}
+                style={[styles.modalButton, { backgroundColor: colors.accentFill }]}
+              >
+                {importing ? (
+                  <ActivityIndicator color={colors.onAccent} />
+                ) : (
+                  <Text allowFontScaling style={[styles.modalButtonText, { color: colors.onAccent }]}>
+                    开始导入
+                  </Text>
+                )}
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      <Modal
+        visible={playlistModalVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setPlaylistModalVisible(false)}
+      >
+        <View style={styles.modalRoot}>
+          <Pressable
+            style={[styles.modalBackdrop, { backgroundColor: colors.scrim }]}
+            onPress={() => setPlaylistModalVisible(false)}
+          />
+          <View
+            style={[
+              styles.modalCard,
+              {
+                backgroundColor: colors.bgElevated,
+                borderColor: colors.separator,
+                shadowColor: colors.shadow,
+              },
+            ]}
+          >
+            <Text allowFontScaling style={[styles.modalTitle, { color: colors.label }]}>
+              {playlistModalMode === 'create' ? '新建歌单' : '重命名歌单'}
+            </Text>
+            <TextInput
+              accessibilityLabel="歌单名称"
+              value={playlistName}
+              onChangeText={setPlaylistName}
+              placeholder="输入歌单名称"
+              placeholderTextColor={colors.label2}
+              style={[
+                styles.modalInput,
+                { color: colors.label, backgroundColor: colors.fillSecondary },
+              ]}
+              autoFocus
+              onSubmitEditing={submitPlaylistModal}
+              allowFontScaling
+            />
+            <View style={styles.modalActions}>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setPlaylistModalVisible(false)}
+                style={[styles.modalButton, { backgroundColor: colors.fillSecondary }]}
+              >
+                <Text allowFontScaling style={[styles.modalButtonText, { color: colors.label }]}>
+                  取消
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                onPress={submitPlaylistModal}
+                style={[styles.modalButton, { backgroundColor: colors.accentFill }]}
+              >
+                <Text allowFontScaling style={[styles.modalButtonText, { color: colors.onAccent }]}>
+                  保存
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>
+    </SafeAreaView>
+  );
+}
+
+const styles = StyleSheet.create({
+  safe: { flex: 1 },
+  content: {
+    paddingHorizontal: spacing.lg,
+    paddingBottom: 180,
+    gap: spacing.md,
+  },
+  pageWrap: {
+    width: '100%',
+    gap: spacing.md,
+  },
+  titleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingTop: spacing.sm,
+  },
+  titleRowDesktop: {
+    paddingTop: 0,
+  },
+  titleActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  desktopStatsGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.md,
+  },
+  desktopStatCard: {
+    flex: 1,
+    minWidth: 210,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    padding: spacing.md,
+    borderRadius: radii.lg,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  desktopStatCover: {
+    width: 56,
+    height: 56,
+    borderRadius: radii.md,
+  },
+  desktopStatIcon: {
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  desktopStatText: {
+    flex: 1,
+    gap: 3,
+  },
+  desktopStatTitle: {
+    ...typeScale.subhead,
+    fontWeight: '600',
+  },
+  desktopStatSub: {
+    ...typeScale.caption1,
+  },
+  largeTitle: {
+    ...typeScale.largeTitle,
+  },
+  offlineChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: spacing.md,
+    minHeight: 40,
+    borderRadius: radii.lg,
+  },
+  offlineChipText: {
+    ...typeScale.footnote,
+    fontWeight: '600',
+  },
+  sectionRow: {
+    gap: spacing.sm,
+    paddingRight: spacing.lg,
+  },
+  sectionChip: {
+    paddingHorizontal: spacing.md,
+    minHeight: 36,
+    borderRadius: radii.lg,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  sectionChipText: {
+    ...typeScale.footnote,
+    fontWeight: '600',
+  },
+  section: {
+    gap: spacing.sm,
+    marginTop: spacing.xs,
+  },
+  sectionHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  sectionHeaderActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  sectionTitle: {
+    ...typeScale.title3,
+  },
+  sectionCount: {
+    ...typeScale.footnote,
+  },
+  headerAction: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    minHeight: touchTarget.minHeight,
+    paddingHorizontal: spacing.xs,
+  },
+  headerActionText: {
+    ...typeScale.subhead,
+    fontWeight: '600',
+  },
+  emptyCard: {
+    alignItems: 'center',
+    gap: spacing.sm,
+    padding: spacing.xl,
+  },
+  emptyText: {
+    ...typeScale.footnote,
+    textAlign: 'center',
+  },
+  listGroup: {
+    gap: spacing.sm,
+  },
+  listCard: {
+    borderRadius: radii.lg,
+    borderWidth: StyleSheet.hairlineWidth,
+    overflow: 'hidden',
+  },
+  loadMoreButton: {
+    minHeight: 42,
+    borderRadius: radii.md,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  loadMoreText: {
+    ...typeScale.footnote,
+    fontWeight: '600',
+  },
+  coverThumbPress: {
+    marginRight: spacing.md,
+    paddingVertical: spacing.sm,
+  },
+  coverPickerCard: {
+    maxHeight: '78%',
+  },
+  coverPickerList: {
+    maxHeight: 320,
+  },
+  coverPickerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    paddingVertical: spacing.sm,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  coverPickerThumb: {
+    width: 44,
+    height: 44,
+    borderRadius: radii.sm,
+  },
+  coverPickerInfo: {
+    flex: 1,
+    gap: 2,
+  },
+  coverPickerTitle: {
+    ...typeScale.subhead,
+    fontWeight: '600',
+  },
+  coverPickerSub: {
+    ...typeScale.caption1,
+  },
+  playlistCard: {
+    marginBottom: spacing.sm,
+  },
+  playlistHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingLeft: spacing.md,
+    paddingRight: spacing.xs,
+  },
+  playlistMain: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    minHeight: 64,
+  },
+  playlistIcon: {
+    width: 40,
+    height: 40,
+    borderRadius: radii.sm,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  playlistCover: {
+    width: 40,
+    height: 40,
+    borderRadius: radii.sm,
+  },
+  playlistText: {
+    flex: 1,
+    gap: 2,
+  },
+  playlistName: {
+    ...typeScale.body,
+    fontWeight: '600',
+  },
+  playlistMeta: {
+    ...typeScale.caption1,
+  },
+  iconButton: {
+    width: touchTarget.minWidth,
+    height: touchTarget.minHeight,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  playlistBody: {
+    paddingHorizontal: spacing.md,
+    paddingBottom: spacing.md,
+    gap: spacing.sm,
+  },
+  playlistQuickActions: {
+    flexDirection: 'row',
+    gap: spacing.sm,
+  },
+  playlistActionBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    minHeight: 42,
+    borderRadius: radii.md,
+    paddingHorizontal: spacing.md,
+  },
+  playlistActionText: {
+    ...typeScale.footnote,
+    fontWeight: '600',
+  },
+  playlistEmpty: {
+    ...typeScale.footnote,
+    paddingVertical: spacing.md,
+  },
+  addCurrentButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    minHeight: 44,
+    borderRadius: radii.md,
+    paddingHorizontal: spacing.md,
+  },
+  addCurrentText: {
+    ...typeScale.footnote,
+    fontWeight: '600',
+    flexShrink: 1,
+  },
+  removeLastButton: {
+    minHeight: 40,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  removeLastText: {
+    ...typeScale.footnote,
+  },
+  downloadRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingLeft: spacing.md,
+    paddingRight: spacing.xs,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    minHeight: 68,
+  },
+  downloadMain: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    paddingVertical: spacing.sm,
+    minHeight: 56,
+  },
+  downloadCover: {
+    position: 'relative',
+    overflow: 'hidden',
+    width: 42,
+    height: 42,
+    borderRadius: radii.sm,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  downloadCoverImg: {
+    width: 42,
+    height: 42,
+    borderRadius: radii.sm,
+  },
+  downloadText: {
+    flex: 1,
+    gap: 3,
+  },
+  downloadTitle: {
+    ...typeScale.subhead,
+    fontWeight: '600',
+  },
+  downloadMeta: {
+    ...typeScale.caption1,
+  },
+  progressTrack: {
+    height: 3,
+    borderRadius: 2,
+    overflow: 'hidden',
+    marginTop: 2,
+  },
+  progressFill: {
+    height: 3,
+    borderRadius: 2,
+  },
+  downloadActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  modalRoot: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: spacing.xl,
+  },
+  modalBackdrop: {
+    ...StyleSheet.absoluteFillObject,
+  },
+  modalCard: {
+    width: '100%',
+    maxWidth: 500,
+    padding: spacing.xl,
+    gap: spacing.lg,
+    borderRadius: radii.lg,
+    borderWidth: StyleSheet.hairlineWidth,
+    shadowOpacity: 0.22,
+    shadowRadius: 24,
+    shadowOffset: { width: 0, height: 10 },
+    elevation: 12,
+  },
+  modalTitle: {
+    ...typeScale.title3,
+  },
+  platformRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.xs,
+  },
+  platformChip: {
+    paddingHorizontal: spacing.md,
+    minHeight: 34,
+    borderRadius: radii.md,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  platformChipText: {
+    ...typeScale.footnote,
+    fontWeight: '600',
+  },
+  importTextArea: {
+    minHeight: 84,
+    borderRadius: radii.md,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+    textAlignVertical: 'top',
+    ...typeScale.subhead,
+  },
+  importHint: {
+    ...typeScale.caption1,
+  },
+  importError: {
+    ...typeScale.caption1,
+    fontWeight: '600',
+  },
+  modalInput: {
+    minHeight: touchTarget.minHeight,
+    borderRadius: radii.md,
+    paddingHorizontal: spacing.md,
+    ...typeScale.body,
+  },
+  modalActions: {
+    flexDirection: 'row',
+    gap: spacing.md,
+  },
+  modalButton: {
+    flex: 1,
+    minHeight: touchTarget.minHeight,
+    borderRadius: radii.md,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  modalButtonText: {
+    ...typeScale.body,
+    fontWeight: '600',
+  },
+});
