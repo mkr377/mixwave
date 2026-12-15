@@ -113,19 +113,19 @@ const withMixWaveIOSLiveActivity = (config) => {
     const appGroupKey = ensureGroup(xcodeProject, 'LiveActivity', `${projectName}/LiveActivity`);
     addSourceFileToTarget(
       xcodeProject,
-      `${projectName}/LiveActivity/MixWaveActivityAttributes.swift`,
+      'MixWaveActivityAttributes.swift',
       appGroupKey,
       mainTargetUuid,
     );
     addSourceFileToTarget(
       xcodeProject,
-      `${projectName}/LiveActivity/MixWaveLiveActivityModule.swift`,
+      'MixWaveLiveActivityModule.swift',
       appGroupKey,
       mainTargetUuid,
     );
     addSourceFileToTarget(
       xcodeProject,
-      `${projectName}/LiveActivity/MixWaveLiveActivityBridge.m`,
+      'MixWaveLiveActivityBridge.m',
       appGroupKey,
       mainTargetUuid,
     );
