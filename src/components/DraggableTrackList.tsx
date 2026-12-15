@@ -1,6 +1,7 @@
 import React, { useCallback, useMemo, useRef, useState } from 'react';
 import {
   Animated,
+  Easing,
   PanResponder,
   Platform,
   Pressable,
@@ -15,7 +16,7 @@ import { radii, spacing, typeScale } from '../theme/tokens';
 import { CoverImage } from './CoverImage';
 
 const DEFAULT_ROW_HEIGHT = 64;
-const HINT_BAR_HEIGHT = 32;
+const USE_NATIVE_DRIVER = Platform.OS !== 'web';
 
 export interface DraggableTrackListProps {
   tracks: UnifiedTrack[];
@@ -27,7 +28,7 @@ interface DraggableRowProps {
   track: UnifiedTrack;
   index: number;
   isActive: boolean;
-  dragTranslateY: Animated.Value;
+  translateY: Animated.Value;
   onRowLayout: (index: number, height: number) => void;
   onDragStart: (index: number) => void;
   onDragMove: (dy: number) => void;
@@ -39,7 +40,7 @@ const DraggableRow = React.memo(function DraggableRow({
   track,
   index,
   isActive,
-  dragTranslateY,
+  translateY,
   onRowLayout,
   onDragStart,
   onDragMove,
@@ -84,6 +85,7 @@ const DraggableRow = React.memo(function DraggableRow({
         {
           borderBottomColor: colors.separator,
           backgroundColor: isActive ? colors.bgElevated : colors.bgCell,
+          transform: [{ translateY }],
         },
         isActive
           ? [
@@ -91,7 +93,6 @@ const DraggableRow = React.memo(function DraggableRow({
               {
                 shadowColor: colors.shadow,
                 borderColor: colors.accentFill,
-                transform: [{ translateY: dragTranslateY }],
               },
             ]
           : null,
@@ -167,9 +168,11 @@ const DraggableRow = React.memo(function DraggableRow({
 });
 
 /**
- * Zero-rerender-during-drag track list for iOS, Android, and Desktop Web.
- * Move events update only Animated.Values (dragged row + floating drop line),
- * eliminating list re-renders while dragging, plus a one-tap pin-to-top button.
+ * Smooth cross-platform drag-to-reorder track list:
+ * - Zero React re-renders while dragging.
+ * - Neighboring rows smoothly slide out of the way via per-row Animated.Values
+ *   using native driver on iOS/Android.
+ * - Includes one-tap pin-to-top action on every row.
  */
 export function DraggableTrackList({
   tracks,
@@ -179,8 +182,14 @@ export function DraggableTrackList({
   const { colors } = useTheme();
   const [draggingIndex, setDraggingIndex] = useState<number | null>(null);
   const dragTranslateY = useRef(new Animated.Value(0)).current;
-  const dropLineY = useRef(new Animated.Value(0)).current;
-  const dropLineOpacity = useRef(new Animated.Value(0)).current;
+
+  // Per-slot shift animations for non-dragged rows.
+  const shiftAnimsRef = useRef<Animated.Value[]>([]);
+  const shiftTargetsRef = useRef<number[]>([]);
+  while (shiftAnimsRef.current.length < tracks.length) {
+    shiftAnimsRef.current.push(new Animated.Value(0));
+    shiftTargetsRef.current.push(0);
+  }
 
   const rowHeightsRef = useRef<number[]>([]);
   const draggingIndexRef = useRef<number | null>(null);
@@ -198,20 +207,54 @@ export function DraggableTrackList({
     return valid.reduce((a, b) => a + b, 0) / valid.length;
   }, []);
 
+  const resetAllShifts = useCallback(() => {
+    const len = shiftAnimsRef.current.length;
+    for (let i = 0; i < len; i += 1) {
+      shiftAnimsRef.current[i].stopAnimation();
+      shiftAnimsRef.current[i].setValue(0);
+      shiftTargetsRef.current[i] = 0;
+    }
+  }, []);
+
+  const animateNeighbors = useCallback(
+    (startIdx: number, nextTarget: number, rowH: number) => {
+      const len = tracksLenRef.current;
+      for (let i = 0; i < len; i += 1) {
+        if (i === startIdx) continue;
+        let desired = 0;
+        if (nextTarget > startIdx && i > startIdx && i <= nextTarget) {
+          desired = -rowH;
+        } else if (nextTarget < startIdx && i >= nextTarget && i < startIdx) {
+          desired = rowH;
+        }
+        if (shiftTargetsRef.current[i] !== desired) {
+          shiftTargetsRef.current[i] = desired;
+          Animated.timing(shiftAnimsRef.current[i], {
+            toValue: desired,
+            duration: 140,
+            easing: Easing.out(Easing.cubic),
+            useNativeDriver: USE_NATIVE_DRIVER,
+          }).start();
+        }
+      }
+    },
+    [],
+  );
+
   const handleRowLayout = useCallback((idx: number, height: number) => {
     rowHeightsRef.current[idx] = height;
   }, []);
 
   const handleDragStart = useCallback(
     (idx: number) => {
+      resetAllShifts();
       draggingIndexRef.current = idx;
       targetIndexRef.current = idx;
       dragTranslateY.setValue(0);
-      dropLineOpacity.setValue(0);
       setDraggingIndex(idx);
       onDragStateChangeRef.current?.(true);
     },
-    [dragTranslateY, dropLineOpacity],
+    [dragTranslateY, resetAllShifts],
   );
 
   const handleDragMove = useCallback(
@@ -224,16 +267,10 @@ export function DraggableTrackList({
       const nextIdx = Math.max(0, Math.min(tracksLenRef.current - 1, startIdx + deltaRows));
       if (nextIdx !== targetIndexRef.current) {
         targetIndexRef.current = nextIdx;
-        if (nextIdx === startIdx) {
-          dropLineOpacity.setValue(0);
-        } else {
-          const lineIndex = nextIdx < startIdx ? nextIdx : nextIdx + 1;
-          dropLineY.setValue(HINT_BAR_HEIGHT + lineIndex * rowH);
-          dropLineOpacity.setValue(1);
-        }
+        animateNeighbors(startIdx, nextIdx, rowH);
       }
     },
-    [dragTranslateY, dropLineOpacity, dropLineY, getAvgRowHeight],
+    [animateNeighbors, dragTranslateY, getAvgRowHeight],
   );
 
   const handleDragEnd = useCallback(() => {
@@ -242,13 +279,13 @@ export function DraggableTrackList({
     draggingIndexRef.current = null;
     targetIndexRef.current = null;
     dragTranslateY.setValue(0);
-    dropLineOpacity.setValue(0);
+    resetAllShifts();
     setDraggingIndex(null);
     onDragStateChangeRef.current?.(false);
     if (from !== null && to !== null && from !== to) {
       onReorderRef.current(from, to);
     }
-  }, [dragTranslateY, dropLineOpacity]);
+  }, [dragTranslateY, resetAllShifts]);
 
   const handlePinToTop = useCallback((idx: number) => {
     if (idx <= 0) return;
@@ -269,32 +306,23 @@ export function DraggableTrackList({
         </Text>
       </View>
 
-      {tracks.map((track, idx) => (
-        <DraggableRow
-          key={track.canonicalKey}
-          track={track}
-          index={idx}
-          isActive={draggingIndex === idx}
-          dragTranslateY={dragTranslateY}
-          onRowLayout={handleRowLayout}
-          onDragStart={handleDragStart}
-          onDragMove={handleDragMove}
-          onDragEnd={handleDragEnd}
-          onPinToTop={handlePinToTop}
-        />
-      ))}
-
-      <Animated.View
-        pointerEvents="none"
-        style={[
-          styles.dropIndicator,
-          {
-            backgroundColor: colors.accentFill,
-            opacity: dropLineOpacity,
-            transform: [{ translateY: dropLineY }],
-          },
-        ]}
-      />
+      {tracks.map((track, idx) => {
+        const isActive = draggingIndex === idx;
+        return (
+          <DraggableRow
+            key={track.canonicalKey}
+            track={track}
+            index={idx}
+            isActive={isActive}
+            translateY={isActive ? dragTranslateY : shiftAnimsRef.current[idx]}
+            onRowLayout={handleRowLayout}
+            onDragStart={handleDragStart}
+            onDragMove={handleDragMove}
+            onDragEnd={handleDragEnd}
+            onPinToTop={handlePinToTop}
+          />
+        );
+      })}
     </View>
   );
 }
@@ -307,7 +335,7 @@ const styles = StyleSheet.create({
     overflow: 'visible',
   },
   hintBar: {
-    height: HINT_BAR_HEIGHT,
+    height: 32,
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.xs,
@@ -378,14 +406,5 @@ const styles = StyleSheet.create({
     height: 44,
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  dropIndicator: {
-    position: 'absolute',
-    top: 0,
-    left: spacing.md,
-    right: spacing.md,
-    height: 2.5,
-    borderRadius: 2,
-    zIndex: 120,
   },
 });
