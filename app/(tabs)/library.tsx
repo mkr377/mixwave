@@ -136,6 +136,9 @@ export default function LibraryScreen(): React.ReactElement {
   const [coverPickerTarget, setCoverPickerTarget] = useState<
     { kind: 'favorites' } | { kind: 'playlist'; id: string } | null
   >(null);
+  const [actionSheetTarget, setActionSheetTarget] = useState<
+    { kind: 'favorites' } | { kind: 'playlist'; id: string } | null
+  >(null);
   const [playlistModalVisible, setPlaylistModalVisible] = useState(false);
   const [playlistModalMode, setPlaylistModalMode] = useState<'create' | 'rename'>('create');
   const [playlistModalTargetId, setPlaylistModalTargetId] = useState<string | null>(null);
@@ -1028,6 +1031,14 @@ export default function LibraryScreen(): React.ReactElement {
                           color={colors.label3}
                         />
                       </Pressable>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel="我喜欢的音乐更多操作"
+                        onPress={() => setActionSheetTarget({ kind: 'favorites' })}
+                        style={styles.iconButton}
+                      >
+                        <Ionicons name="ellipsis-horizontal" size={20} color={colors.label2} />
+                      </Pressable>
                     </View>
                     {expanded ? (
                       <View style={styles.playlistBody}>
@@ -1050,24 +1061,6 @@ export default function LibraryScreen(): React.ReactElement {
                               播放全部
                             </Text>
                           </Pressable>
-                          <Pressable
-                            accessibilityRole="button"
-                            accessibilityLabel="设置我喜欢的音乐封面"
-                            onPress={() => setCoverPickerTarget({ kind: 'favorites' })}
-                            style={[
-                              styles.playlistActionBtn,
-                              { backgroundColor: colors.fillSecondary },
-                            ]}
-                          >
-                            <Ionicons name="image-outline" size={16} color={colors.label} />
-                            <Text
-                              allowFontScaling
-                              numberOfLines={1}
-                              style={[styles.playlistActionText, { color: colors.label }]}
-                            >
-                              设封面
-                            </Text>
-                          </Pressable>
                           {!isSearchingLibrary && !offlineOnly && visibleFavorites.length > 1 ? (
                             <Pressable
                               accessibilityRole="button"
@@ -1075,6 +1068,7 @@ export default function LibraryScreen(): React.ReactElement {
                               onPress={() => setReorderTarget({ kind: 'favorites' })}
                               style={[
                                 styles.playlistActionBtn,
+                                styles.playlistActionBtnSecondary,
                                 { backgroundColor: colors.fillSecondary },
                               ]}
                             >
@@ -1210,37 +1204,23 @@ export default function LibraryScreen(): React.ReactElement {
                       </Pressable>
                       <Pressable
                         accessibilityRole="button"
-                        accessibilityLabel="重命名歌单"
-                        onPress={() => openRenamePlaylist(playlist.id, playlist.name)}
+                        accessibilityLabel={`${playlist.name} 更多操作`}
+                        onPress={() => setActionSheetTarget({ kind: 'playlist', id: playlist.id })}
                         style={styles.iconButton}
                       >
-                        <Ionicons name="pencil-outline" size={19} color={colors.label2} />
-                      </Pressable>
-                      <Pressable
-                        accessibilityRole="button"
-                        accessibilityLabel="删除歌单"
-                        onPress={() => confirmDeletePlaylist(playlist.id, playlist.name)}
-                        style={styles.iconButton}
-                      >
-                        <Ionicons name="trash-outline" size={19} color={colors.danger} />
+                        <Ionicons name="ellipsis-horizontal" size={20} color={colors.label2} />
                       </Pressable>
                     </View>
                     {expanded ? (
                       <View style={styles.playlistBody}>
                         {playlist.tracks.length > 0 ? (
-                          <View
-                            style={[
-                              styles.playlistQuickActions,
-                              !isDesktop && styles.playlistQuickActionsGrid,
-                            ]}
-                          >
+                          <View style={styles.playlistQuickActions}>
                             <Pressable
                               accessibilityRole="button"
                               accessibilityLabel={`播放全部 ${playlist.name}`}
                               onPress={() => playTrack(playlist.tracks[0], playlist.tracks)}
                               style={[
                                 styles.playlistActionBtn,
-                                !isDesktop && styles.playlistActionBtnGrid,
                                 { backgroundColor: colors.accentFill },
                               ]}
                             >
@@ -1253,48 +1233,6 @@ export default function LibraryScreen(): React.ReactElement {
                                 播放全部
                               </Text>
                             </Pressable>
-                            <Pressable
-                              accessibilityRole="button"
-                              accessibilityLabel={`全部喜欢 ${playlist.name}`}
-                              onPress={() =>
-                                handleFavoriteAllPlaylist(playlist.name, playlist.tracks)
-                              }
-                              style={[
-                                styles.playlistActionBtn,
-                                !isDesktop && styles.playlistActionBtnGrid,
-                                { backgroundColor: colors.fillSecondary },
-                              ]}
-                            >
-                              <Ionicons name="heart" size={16} color={colors.accentText} />
-                              <Text
-                                allowFontScaling
-                                numberOfLines={1}
-                                style={[styles.playlistActionText, { color: colors.label }]}
-                              >
-                                全部喜欢
-                              </Text>
-                            </Pressable>
-                            <Pressable
-                              accessibilityRole="button"
-                              accessibilityLabel={`设置 ${playlist.name} 封面`}
-                              onPress={() =>
-                                setCoverPickerTarget({ kind: 'playlist', id: playlist.id })
-                              }
-                              style={[
-                                styles.playlistActionBtn,
-                                !isDesktop && styles.playlistActionBtnGrid,
-                                { backgroundColor: colors.fillSecondary },
-                              ]}
-                            >
-                              <Ionicons name="image-outline" size={16} color={colors.label} />
-                              <Text
-                                allowFontScaling
-                                numberOfLines={1}
-                                style={[styles.playlistActionText, { color: colors.label }]}
-                              >
-                                设封面
-                              </Text>
-                            </Pressable>
                             {!isSearchingLibrary && !offlineOnly && playlist.tracks.length > 1 ? (
                               <Pressable
                                 accessibilityRole="button"
@@ -1304,7 +1242,7 @@ export default function LibraryScreen(): React.ReactElement {
                                 }
                                 style={[
                                   styles.playlistActionBtn,
-                                  !isDesktop && styles.playlistActionBtnGrid,
+                                  styles.playlistActionBtnSecondary,
                                   { backgroundColor: colors.fillSecondary },
                                 ]}
                               >
@@ -1713,6 +1651,7 @@ export default function LibraryScreen(): React.ReactElement {
         </View>
       </Modal>
 
+
       <Modal
         visible={importModalVisible}
         transparent
@@ -1840,6 +1779,7 @@ export default function LibraryScreen(): React.ReactElement {
         </View>
       </Modal>
 
+
       <Modal
         visible={playlistModalVisible}
         transparent
@@ -1901,6 +1841,172 @@ export default function LibraryScreen(): React.ReactElement {
           </View>
         </View>
       </Modal>
+
+      {(() => {
+        if (!actionSheetTarget) return null;
+        const isFavTarget = actionSheetTarget.kind === 'favorites';
+        const targetPlaylist =
+          actionSheetTarget.kind === 'playlist'
+            ? playlists.find((p) => p.id === actionSheetTarget.id)
+            : undefined;
+        if (!isFavTarget && !targetPlaylist) return null;
+
+        const sheetTitle = isFavTarget ? '我喜欢的音乐' : targetPlaylist!.name;
+        const sheetTracks = isFavTarget ? favorites : targetPlaylist!.tracks;
+        const sheetCoverCandidates = isFavTarget
+          ? favoritesCoverCandidates
+          : collectTrackCovers(targetPlaylist!.tracks);
+        const sheetCover = isFavTarget
+          ? favoritesCoverUrl ?? sheetCoverCandidates[0]
+          : targetPlaylist!.coverUrl ?? sheetCoverCandidates[0];
+        const canPickCover = sheetTracks.some((t) => Boolean(t.meta.coverUrl));
+        const canReorder = !isSearchingLibrary && !offlineOnly && sheetTracks.length > 1;
+
+        return (
+          <Modal
+            visible
+            transparent
+            animationType={isDesktop ? 'fade' : 'slide'}
+            onRequestClose={() => setActionSheetTarget(null)}
+          >
+            <View style={[styles.sheetRoot, isDesktop && styles.sheetRootDesktop]}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="关闭更多操作"
+                style={[styles.sheetBackdrop, { backgroundColor: colors.scrim }]}
+                onPress={() => setActionSheetTarget(null)}
+              />
+              <GlassSurface
+                style={[
+                  styles.sheetCard,
+                  isDesktop && styles.sheetCardDesktop,
+                  { paddingBottom: Math.max(spacing.lg, insets.bottom + spacing.md) },
+                ]}
+                borderRadius={radii.lg}
+                intensity={75}
+              >
+                {!isDesktop ? (
+                  <View style={[styles.sheetHandle, { backgroundColor: colors.separator }]} />
+                ) : null}
+                <View style={[styles.sheetHeader, { borderBottomColor: colors.separator }]}>
+                  <CoverImage
+                    uri={sheetCover}
+                    fallbackUris={sheetCoverCandidates}
+                    style={styles.sheetThumb}
+                    fallbackIcon={isFavTarget ? 'heart' : 'albums-outline'}
+                    fallbackIconSize={18}
+                    fallbackIconColor={colors.accentText}
+                  />
+                  <View style={styles.sheetHeaderText}>
+                    <Text
+                      allowFontScaling
+                      numberOfLines={1}
+                      style={[styles.sheetTitle, { color: colors.label }]}
+                    >
+                      {sheetTitle}
+                    </Text>
+                    <Text allowFontScaling style={[styles.sheetSub, { color: colors.label2 }]}>
+                      {sheetTracks.length} 首歌曲
+                    </Text>
+                  </View>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="关闭"
+                    onPress={() => setActionSheetTarget(null)}
+                    style={styles.iconButton}
+                  >
+                    <Ionicons name="close" size={20} color={colors.label2} />
+                  </Pressable>
+                </View>
+
+                <View style={styles.sheetList}>
+                  {!isFavTarget && sheetTracks.length > 0 ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => {
+                        setActionSheetTarget(null);
+                        handleFavoriteAllPlaylist(targetPlaylist!.name, targetPlaylist!.tracks);
+                      }}
+                      style={[styles.sheetRow, { borderBottomColor: colors.separator }]}
+                    >
+                      <Ionicons name="heart-outline" size={20} color={colors.accentText} />
+                      <Text allowFontScaling style={[styles.sheetRowText, { color: colors.label }]}>
+                        全部添加到我喜欢
+                      </Text>
+                    </Pressable>
+                  ) : null}
+
+                  {canPickCover ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => {
+                        const target = actionSheetTarget;
+                        setActionSheetTarget(null);
+                        setCoverPickerTarget(target);
+                      }}
+                      style={[styles.sheetRow, { borderBottomColor: colors.separator }]}
+                    >
+                      <Ionicons name="image-outline" size={20} color={colors.label} />
+                      <Text allowFontScaling style={[styles.sheetRowText, { color: colors.label }]}>
+                        更换封面
+                      </Text>
+                    </Pressable>
+                  ) : null}
+
+                  {canReorder ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => {
+                        const target = actionSheetTarget;
+                        setActionSheetTarget(null);
+                        setReorderTarget(target);
+                      }}
+                      style={[styles.sheetRow, { borderBottomColor: colors.separator }]}
+                    >
+                      <Ionicons name="swap-vertical-outline" size={20} color={colors.label} />
+                      <Text allowFontScaling style={[styles.sheetRowText, { color: colors.label }]}>
+                        调节歌曲顺序
+                      </Text>
+                    </Pressable>
+                  ) : null}
+
+                  {!isFavTarget ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => {
+                        setActionSheetTarget(null);
+                        openRenamePlaylist(targetPlaylist!.id, targetPlaylist!.name);
+                      }}
+                      style={[styles.sheetRow, { borderBottomColor: colors.separator }]}
+                    >
+                      <Ionicons name="pencil-outline" size={20} color={colors.label} />
+                      <Text allowFontScaling style={[styles.sheetRowText, { color: colors.label }]}>
+                        重命名歌单
+                      </Text>
+                    </Pressable>
+                  ) : null}
+
+                  {!isFavTarget ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => {
+                        setActionSheetTarget(null);
+                        confirmDeletePlaylist(targetPlaylist!.id, targetPlaylist!.name);
+                      }}
+                      style={styles.sheetRowDanger}
+                    >
+                      <Ionicons name="trash-outline" size={20} color={colors.danger} />
+                      <Text allowFontScaling style={[styles.sheetRowText, { color: colors.danger }]}>
+                        删除歌单
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+              </GlassSurface>
+            </View>
+          </Modal>
+        );
+      })()}
       <LocatePlayingButton
         visible={Boolean(currentTrackLocation) && locateVisible}
         onPress={handleLocateCurrentTrack}
@@ -2226,22 +2332,19 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     gap: spacing.sm,
   },
-  playlistQuickActionsGrid: {
-    flexWrap: 'wrap',
-  },
   playlistActionBtn: {
     flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 5,
+    gap: 6,
     minHeight: 40,
     borderRadius: radii.md,
-    paddingHorizontal: spacing.sm,
+    paddingHorizontal: spacing.md,
   },
-  playlistActionBtnGrid: {
-    flexBasis: '47%',
-    flexGrow: 1,
+  playlistActionBtnSecondary: {
+    flex: 0,
+    minWidth: 92,
   },
   playlistActionText: {
     ...typeScale.footnote,
@@ -2403,5 +2506,82 @@ const styles = StyleSheet.create({
   modalButtonText: {
     ...typeScale.body,
     fontWeight: '600',
+  },
+  sheetRoot: {
+    flex: 1,
+    justifyContent: 'flex-end',
+  },
+  sheetRootDesktop: {
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: spacing.xl,
+  },
+  sheetBackdrop: {
+    ...StyleSheet.absoluteFillObject,
+  },
+  sheetCard: {
+    borderBottomLeftRadius: 0,
+    borderBottomRightRadius: 0,
+    paddingTop: spacing.sm,
+    overflow: 'hidden',
+  },
+  sheetCardDesktop: {
+    width: '100%',
+    maxWidth: 400,
+    borderBottomLeftRadius: radii.lg,
+    borderBottomRightRadius: radii.lg,
+    paddingTop: spacing.md,
+  },
+  sheetHandle: {
+    width: 36,
+    height: 4,
+    borderRadius: 2,
+    alignSelf: 'center',
+    marginBottom: spacing.sm,
+  },
+  sheetHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    paddingHorizontal: spacing.lg,
+    paddingBottom: spacing.md,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  sheetThumb: {
+    width: 42,
+    height: 42,
+    borderRadius: radii.sm,
+  },
+  sheetHeaderText: {
+    flex: 1,
+    gap: 2,
+  },
+  sheetTitle: {
+    ...typeScale.subhead,
+    fontWeight: '600',
+  },
+  sheetSub: {
+    ...typeScale.caption1,
+  },
+  sheetList: {
+    paddingHorizontal: spacing.lg,
+    paddingTop: spacing.xs,
+  },
+  sheetRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    minHeight: 50,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  sheetRowDanger: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    minHeight: 50,
+    marginTop: spacing.xs,
+  },
+  sheetRowText: {
+    ...typeScale.body,
   },
 });
