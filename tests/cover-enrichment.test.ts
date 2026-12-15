@@ -295,37 +295,144 @@ describe('playlist/favorites/discover cover enrichment & self-healing', () => {
     const merged = rehydrateTrack(remoteRecord, existing);
     expect(merged.meta.coverUrl).toBe('https://p1.music.126.net/already-fixed.jpg');
 
-    // Simulate runtime broken CDN cover triggering repairBrokenTrackCover.
-    const brokenTrack = makeTrack(
-      'fallbacksong::singer',
-      'FallbackSong',
-      'imported',
-      'other:1',
-      'https://expired.cdn.example/dead.jpg',
-    );
-    useLibraryStore.getState().addFavorite(brokenTrack);
-    usePlayerStore.getState().setQueue([brokenTrack], 0);
+    // Simulate runtime broken CDN cover triggering repairBrokenTrackCover (with QQ batch returning empty).
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async () => jsonResponse({})) as unknown as typeof fetch;
+    try {
+      const brokenTrack = makeTrack(
+        'fallbacksong::singer',
+        'FallbackSong',
+        'imported',
+        'other:1',
+        'https://expired.cdn.example/dead.jpg',
+      );
+      useLibraryStore.getState().addFavorite(brokenTrack);
+      usePlayerStore.getState().setQueue([brokenTrack], 0);
 
-    const fixed = await repairBrokenTrackCover(brokenTrack);
-    expect(fixed).toBe('https://p1.music.126.net/from-search.jpg');
-    expect(useLibraryStore.getState().favorites[0].meta.coverUrl).toBe(
-      'https://p1.music.126.net/from-search.jpg',
+      const fixed = await repairBrokenTrackCover(brokenTrack);
+      expect(fixed).toBe('https://p1.music.126.net/from-search.jpg');
+      expect(useLibraryStore.getState().favorites[0].meta.coverUrl).toBe(
+        'https://p1.music.126.net/from-search.jpg',
+      );
+      expect(usePlayerStore.getState().currentTrack?.meta.coverUrl).toBe(
+        'https://p1.music.126.net/from-search.jpg',
+      );
+
+      // resolveTrackCoversBatch progressive callback works for collection "load more" slices.
+      const seenBatches: Array<Record<string, string>> = [];
+      const batchResult = await resolveTrackCoversBatch(
+        [makeTrack('fallbacksong::singer', 'FallbackSong', 'imported', 'other:2', undefined)],
+        {
+          onBatchResolved: (b) => seenBatches.push(b),
+        },
+      );
+      expect(batchResult.get('fallbacksong::singer')).toBe(
+        'https://p1.music.126.net/from-search.jpg',
+      );
+      expect(seenBatches).toHaveLength(1);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('applies CDN thumbnail size hints for list rows and falls back to QQ musicu batch when Netease returns 405', async () => {
+    const thumbNetease = buildCoverCandidates(
+      'https://p1.music.126.net/abc/109951165566379710.jpg',
+      undefined,
+      'thumb',
     );
-    expect(usePlayerStore.getState().currentTrack?.meta.coverUrl).toBe(
-      'https://p1.music.126.net/from-search.jpg',
+    expect(thumbNetease[0]).toBe(
+      'https://p1.music.126.net/abc/109951165566379710.jpg?param=180y180',
+    );
+    expect(thumbNetease[1]).toBe('https://p1.music.126.net/abc/109951165566379710.jpg');
+
+    const thumbQq = buildCoverCandidates(
+      'https://y.gtimg.cn/music/photo_new/T002R500x500M000000MkMni19ClKG.jpg',
+      undefined,
+      'thumb',
+    );
+    expect(thumbQq[0]).toBe(
+      'https://y.gtimg.cn/music/photo_new/T002R150x150M000000MkMni19ClKG.jpg',
     );
 
-    // resolveTrackCoversBatch progressive callback works for collection "load more" slices.
-    const seenBatches: Array<Record<string, string>> = [];
-    const batchResult = await resolveTrackCoversBatch(
-      [makeTrack('fallbacksong::singer', 'FallbackSong', 'imported', 'other:2', undefined)],
-      {
-        onBatchResolved: (b) => seenBatches.push(b),
-      },
+    const tracks = [
+      makeTrack(
+        'qingtian::zhoujielun',
+        '晴天',
+        'meting_mirror',
+        'netease:186016',
+        'https://api.injahow.cn/meting/?server=netease&type=pic&id=bad1',
+        'netease',
+      ),
+      makeTrack(
+        'qilixiang::zhoujielun',
+        '七里香',
+        'meting_mirror',
+        'netease:186001',
+        'https://api.injahow.cn/meting/?server=netease&type=pic&id=bad2',
+        'netease',
+      ),
+    ];
+
+    let neteaseCalls = 0;
+    let qqBatchCalls = 0;
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('music.163.com/api/song/detail')) {
+        neteaseCalls += 1;
+        return jsonResponse({ code: 405, msg: '操作频繁，请稍候再试' });
+      }
+      if (url.includes('u.y.qq.com/cgi-bin/musicu.fcg')) {
+        qqBatchCalls += 1;
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        expect(Object.keys(parsed)).toHaveLength(2);
+        return jsonResponse({
+          req_0: {
+            data: {
+              body: {
+                song: {
+                  list: [
+                    {
+                      name: '晴天',
+                      singer: [{ name: '歌手' }],
+                      album: { mid: '000MkMni19ClKG' },
+                    },
+                  ],
+                },
+              },
+            },
+          },
+          req_1: {
+            data: {
+              body: {
+                song: {
+                  list: [
+                    {
+                      name: '七里香',
+                      singer: [{ name: '歌手' }],
+                      album: { mid: '003DFRzD192KKD' },
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        });
+      }
+      return jsonResponse({}, 404);
+    }) as unknown as typeof fetch;
+
+    const resolved = await resolveTrackCoversBatch(tracks, {
+      fetchImpl: mockFetch,
+      allowSearchFallback: false,
+    });
+    expect(neteaseCalls).toBe(1);
+    expect(qqBatchCalls).toBe(1);
+    expect(resolved.get('qingtian::zhoujielun')).toBe(
+      'https://y.gtimg.cn/music/photo_new/T002R500x500M000000MkMni19ClKG.jpg',
     );
-    expect(batchResult.get('fallbacksong::singer')).toBe(
-      'https://p1.music.126.net/from-search.jpg',
+    expect(resolved.get('qilixiang::zhoujielun')).toBe(
+      'https://y.gtimg.cn/music/photo_new/T002R500x500M000003DFRzD192KKD.jpg',
     );
-    expect(seenBatches).toHaveLength(1);
   });
 });

@@ -547,6 +547,7 @@ export default function PlayerScreen(): React.ReactElement {
         <CoverImage
           uri={effectiveCoverUrl}
           fallbackUris={fallbackCoverUris}
+          sizeHint="full"
           style={[styles.cover, { width: coverSize, height: coverSize }]}
           fallbackStyle={styles.coverFallback}
           fallbackIcon="musical-notes"

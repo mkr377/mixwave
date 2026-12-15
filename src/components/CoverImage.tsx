@@ -11,18 +11,22 @@ import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../theme';
 import {
   buildCoverCandidates,
+  isMajorDirectCoverHost,
   markCoverHostFailed,
   markCoverHostSuccess,
   normalizeCoverUri,
+  type CoverSizeHint,
 } from '../utils/coverUrl';
 
 export { buildCoverCandidates, normalizeCoverUri };
 
-const COVER_LOAD_TIMEOUT_MS = 3500;
+const FRAGILE_LOAD_TIMEOUT_MS = 3500;
+const DIRECT_CDN_LOAD_TIMEOUT_MS = 8500;
 
 export interface CoverImageProps {
   uri?: string | null;
   fallbackUris?: Array<string | null | undefined>;
+  sizeHint?: CoverSizeHint;
   style?: StyleProp<ImageStyle>;
   fallbackStyle?: StyleProp<ViewStyle>;
   fallbackIcon?: keyof typeof Ionicons.glyphMap;
@@ -39,6 +43,7 @@ export interface CoverImageProps {
 export const CoverImage = React.memo(function CoverImage({
   uri,
   fallbackUris,
+  sizeHint = 'card',
   style,
   fallbackStyle,
   fallbackIcon = 'musical-note',
@@ -51,9 +56,9 @@ export const CoverImage = React.memo(function CoverImage({
 
   const fallbackKey = fallbackUris ? fallbackUris.filter(Boolean).join('|') : '';
   const candidates = useMemo(
-    () => buildCoverCandidates(uri, fallbackUris),
+    () => buildCoverCandidates(uri, fallbackUris, sizeHint),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [uri, fallbackKey],
+    [uri, fallbackKey, sizeHint],
   );
   const candidatesKey = candidates.join('|');
   const [index, setIndex] = useState(0);
@@ -82,11 +87,16 @@ export const CoverImage = React.memo(function CoverImage({
     if (activeUri.startsWith('data:') || activeUri.startsWith('file:')) return;
     if (index + 1 >= candidates.length) return;
 
+    const isDirectCdn = isMajorDirectCoverHost(activeUri);
+    const timeoutMs = isDirectCdn ? DIRECT_CDN_LOAD_TIMEOUT_MS : FRAGILE_LOAD_TIMEOUT_MS;
+
     const timer = setTimeout(() => {
       if (loadedUriRef.current === activeUri) return;
-      markCoverHostFailed(activeUri);
+      if (!isDirectCdn) {
+        markCoverHostFailed(activeUri);
+      }
       setIndex((prev) => (prev === index ? prev + 1 : prev));
-    }, COVER_LOAD_TIMEOUT_MS);
+    }, timeoutMs);
 
     return () => clearTimeout(timer);
   }, [activeUri, candidates.length, index]);
@@ -94,13 +104,18 @@ export const CoverImage = React.memo(function CoverImage({
   if (activeUri) {
     return (
       <Image
+        key={activeUri}
         source={{ uri: activeUri }}
+        resizeMethod="resize"
+        fadeDuration={0}
         onLoad={() => {
           loadedUriRef.current = activeUri;
           markCoverHostSuccess(activeUri);
         }}
         onError={() => {
-          markCoverHostFailed(activeUri);
+          if (!isMajorDirectCoverHost(activeUri)) {
+            markCoverHostFailed(activeUri);
+          }
           setIndex((prev) => (prev === index ? prev + 1 : prev));
         }}
         style={style}

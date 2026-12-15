@@ -1,16 +1,22 @@
 import { Platform } from 'react-native';
 import {
+  applyCoverSizeHint,
+  isMajorDirectCoverHost,
   isMetingPicUrl,
   isUnreliableCoverUrl,
   normalizeCoverUri,
   normalizeKuwoCoverUrl,
+  type CoverSizeHint,
 } from './coverUrlCheck';
 
 export {
+  applyCoverSizeHint,
+  isMajorDirectCoverHost,
   isMetingPicUrl,
   isUnreliableCoverUrl,
   normalizeCoverUri,
   normalizeKuwoCoverUrl,
+  type CoverSizeHint,
 };
 
 const HOST_COOLDOWN_MS = 2 * 60 * 1000;
@@ -111,6 +117,7 @@ function orderedMetingMirrors(): string[] {
 export function buildCoverCandidates(
   uri?: string | null,
   fallbackUris?: Array<string | null | undefined>,
+  sizeHint?: CoverSizeHint,
 ): string[] {
   const rawList: string[] = [];
   const primary = normalizeCoverUri(uri);
@@ -138,6 +145,16 @@ export function buildCoverCandidates(
   const expanded: string[] = [];
   const pushUnique = (value?: string) => {
     if (value && !expanded.includes(value)) expanded.push(value);
+  };
+  const pushWithSize = (value?: string) => {
+    if (!value) return;
+    if (sizeHint) {
+      const sized = applyCoverSizeHint(value, sizeHint);
+      if (sized !== value) {
+        pushUnique(sized);
+      }
+    }
+    pushUnique(value);
   };
 
   for (const item of orderedRaw) {
@@ -174,12 +191,12 @@ export function buildCoverCandidates(
       const validHttps = `https://${sub}.kuwo.cn${pathPart}`;
       const img4Https = `https://img4.kuwo.cn${pathPart}`;
       const httpUrl = item.replace(/^https:\/\//i, 'http://');
-      pushUnique(validHttps);
+      pushWithSize(validHttps);
       if (sub.toLowerCase() !== 'img4') {
-        pushUnique(img4Https);
+        pushWithSize(img4Https);
       }
       if (Platform.OS === 'web') {
-        pushUnique(buildWebProxyUrl(validHttps));
+        pushUnique(buildWebProxyUrl(applyCoverSizeHint(validHttps, sizeHint)));
         pushUnique(buildWebProxyUrl(httpUrl));
       }
       pushUnique(httpUrl);
@@ -187,20 +204,20 @@ export function buildCoverCandidates(
     }
 
     if (Platform.OS === 'web') {
-      pushUnique(item);
+      pushWithSize(item);
       if (/^http:\/\//i.test(item)) {
-        pushUnique(item.replace(/^http:\/\//i, 'https://'));
+        pushWithSize(item.replace(/^http:\/\//i, 'https://'));
       }
-      pushUnique(buildWebProxyUrl(item));
+      pushUnique(buildWebProxyUrl(applyCoverSizeHint(item, sizeHint)));
       if (/^http:\/\//i.test(item)) {
-        pushUnique(buildWebProxyUrl(item.replace(/^http:\/\//i, 'https://')));
+        pushUnique(buildWebProxyUrl(applyCoverSizeHint(item.replace(/^http:\/\//i, 'https://'), sizeHint)));
       }
     } else if (/^http:\/\//i.test(item)) {
       // On native (especially iOS / LiveContainer ATS), always prefer HTTPS first.
-      pushUnique(item.replace(/^http:\/\//i, 'https://'));
+      pushWithSize(item.replace(/^http:\/\//i, 'https://'));
       pushUnique(item);
     } else {
-      pushUnique(item);
+      pushWithSize(item);
     }
   }
 

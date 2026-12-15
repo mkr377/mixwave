@@ -112,6 +112,7 @@ export const TrackRow = React.memo(function TrackRow({
         <View style={styles.coverWrap}>
           <CoverImage
             uri={track.meta.coverUrl}
+            sizeHint="thumb"
             style={styles.cover}
             fallbackIcon="musical-note"
             fallbackIconSize={20}

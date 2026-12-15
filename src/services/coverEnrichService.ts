@@ -1,5 +1,8 @@
 import type { UnifiedTrack } from '../core/models';
-import { fetchNeteaseSongDetailCovers } from '../core/playlist/PlaylistImporter';
+import {
+  fetchNeteaseSongDetailCovers,
+  resetNeteaseSongDetailCircuit,
+} from '../core/playlist/PlaylistImporter';
 import { asArray, asRecord, fetchWithTimeout, resolveFetch, str } from '../core/sources/adapter';
 import { useDownloadStore } from '../store/downloadStore';
 import { useLibraryStore } from '../store/libraryStore';
@@ -24,6 +27,7 @@ export function resetCoverEnrichState(): void {
   failedAtMap.clear();
   inFlightKeys.clear();
   repairedAtMap.clear();
+  resetNeteaseSongDetailCircuit();
 }
 
 export function needsCoverEnrichment(track: UnifiedTrack): boolean {
@@ -133,6 +137,149 @@ async function fetchQqCover(
   }
 }
 
+function normalizeMatchToken(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/[\s\-_·.,，。!?！？()（）\[\]【】《》'":：/\\]+/g, '')
+    .trim();
+}
+
+function pickBestQqSearchCover(
+  songList: unknown[],
+  track: UnifiedTrack,
+  excludeUrl?: string,
+): string | undefined {
+  const targetTitle = normalizeMatchToken(track.meta.title);
+  const targetArtists = track.meta.artists
+    .map((a) => normalizeMatchToken(a))
+    .filter((a) => a && a !== '未知歌手');
+  const queryWantsAccompaniment = /伴奏|ktv|铃声/i.test(track.meta.title);
+
+  let bestUrl: string | undefined;
+  let bestScore = -1;
+
+  for (const item of songList) {
+    const rec = asRecord(item);
+    const albumMid = str(asRecord(rec.album).mid).trim();
+    if (!albumMid || albumMid === '00000000000000') continue;
+    const url = `https://y.gtimg.cn/music/photo_new/T002R500x500M000${encodeURIComponent(albumMid)}.jpg`;
+    if (excludeUrl && url === excludeUrl) continue;
+
+    const name = str(rec.name) || str(rec.title);
+    const normName = normalizeMatchToken(name);
+    const singers = asArray(rec.singer)
+      .map((s) => normalizeMatchToken(str(asRecord(s).name)))
+      .filter(Boolean);
+    const isAccompaniment = !queryWantsAccompaniment && /伴奏|ktv|铃声/i.test(name);
+
+    let score = isAccompaniment ? 0 : 10;
+    if (targetTitle && normName) {
+      if (normName === targetTitle) score += 40;
+      else if (normName.includes(targetTitle) || targetTitle.includes(normName)) score += 22;
+    }
+    if (
+      targetArtists.length > 0 &&
+      singers.some((s) => targetArtists.some((ta) => s === ta || s.includes(ta) || ta.includes(s)))
+    ) {
+      score += 30;
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestUrl = url;
+    }
+  }
+
+  // Require at least title overlap (score >= 32) so unrelated QQ search results are never applied.
+  return bestScore >= 32 ? bestUrl : undefined;
+}
+
+/**
+ * Batch-resolve direct Tencent CDN album covers (`y.gtimg.cn`) by multiplexing up to
+ * 12 track queries into a single `u.y.qq.com/cgi-bin/musicu.fcg` POST request (~400ms).
+ * Never triggers Netease 405 rate limits and works for any platform or legacy track.
+ */
+async function fetchQqBatchCoversByQuery(
+  tracks: UnifiedTrack[],
+  fetchImpl: typeof fetch,
+  signal: AbortSignal | undefined,
+  excludeUrl: ((track: UnifiedTrack) => string | undefined) | undefined,
+  onBatch: (batch: Record<string, string>) => void,
+): Promise<void> {
+  if (tracks.length === 0) return;
+  const batchSize = 12;
+  const batches: UnifiedTrack[][] = [];
+  for (let i = 0; i < tracks.length; i += batchSize) {
+    batches.push(tracks.slice(i, i + batchSize));
+  }
+
+  const concurrency = 2;
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < batches.length && !signal?.aborted) {
+      const slice = batches[cursor];
+      cursor += 1;
+      const body: Record<string, unknown> = {};
+      const validIndices: number[] = [];
+      slice.forEach((track, idx) => {
+        const artist =
+          track.meta.artists[0] && track.meta.artists[0] !== '未知歌手'
+            ? track.meta.artists[0]
+            : '';
+        const query = [track.meta.title, artist].filter(Boolean).join(' ').trim();
+        if (!query) return;
+        validIndices.push(idx);
+        body[`req_${idx}`] = {
+          method: 'DoSearchForQQMusicDesktop',
+          module: 'music.search.SearchCgiService',
+          param: {
+            num_per_page: 3,
+            page_num: 1,
+            query,
+            search_type: 0,
+          },
+        };
+      });
+      if (validIndices.length === 0) continue;
+      try {
+        const res = await fetchWithTimeout(
+          fetchImpl,
+          'https://u.y.qq.com/cgi-bin/musicu.fcg',
+          {
+            method: 'POST',
+            signal,
+            headers: {
+              'User-Agent': DEFAULT_BROWSER_UA,
+              Referer: 'https://y.qq.com/',
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify(body),
+          },
+          5500,
+        );
+        if (!res.ok) continue;
+        const json = asRecord(await res.json());
+        const resolvedBatch: Record<string, string> = {};
+        for (const idx of validIndices) {
+          const track = slice[idx];
+          const reqNode = asRecord(json[`req_${idx}`]);
+          const list = asArray(asRecord(asRecord(asRecord(reqNode.data).body).song).list);
+          const url = pickBestQqSearchCover(list, track, excludeUrl?.(track));
+          if (url) {
+            resolvedBatch[track.canonicalKey] = url;
+          }
+        }
+        onBatch(resolvedBatch);
+      } catch {
+        // Ignore transient network error for this batch and continue remaining batches.
+      }
+    }
+  };
+
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, batches.length) }, () => worker()),
+  );
+}
+
 async function fetchAggregatorCover(
   track: UnifiedTrack,
   excludeUrl?: string,
@@ -213,7 +360,7 @@ export async function resolveTrackCoversBatch(
     return clean;
   };
 
-  // Phase 1: Batch Netease official song/detail (50 songs per ~110ms request).
+  // Phase 1: Batch Netease official song/detail (100 songs per request, auto-trips on 405).
   const neteaseTracks: Array<{ track: UnifiedTrack; songId: string }> = [];
   for (const track of deduped) {
     const songId = extractNeteaseSongId(track);
@@ -225,8 +372,8 @@ export async function resolveTrackCoversBatch(
       {
         fetchImpl,
         signal: options.signal,
-        batchSize: 50,
-        maxBatches: Math.ceil(neteaseTracks.length / 50),
+        batchSize: 100,
+        maxBatches: Math.ceil(neteaseTracks.length / 100),
       },
     );
     const batch: Record<string, string> = {};
@@ -305,10 +452,32 @@ export async function resolveTrackCoversBatch(
     emitBatch(batch);
   }
 
-  // Phase 4: Optional aggregator search fallback for tracks without direct platform IDs.
+  // Phase 4: High-throughput QQ musicu.fcg batch lookup (12 tracks per single POST,
+  // immune to Netease 405 rate limits and works for any track regardless of source ID).
+  const remainingForQqBatch = deduped.filter((t) => !resolved.has(t.canonicalKey));
+  if (remainingForQqBatch.length > 0 && !options.signal?.aborted) {
+    await fetchQqBatchCoversByQuery(
+      remainingForQqBatch,
+      fetchImpl,
+      options.signal,
+      options.excludeUrl,
+      (batch) => {
+        const cleanBatch: Record<string, string> = {};
+        for (const [key, rawUrl] of Object.entries(batch)) {
+          const target = remainingForQqBatch.find((t) => t.canonicalKey === key);
+          if (!target) continue;
+          const ok = accept(target, rawUrl);
+          if (ok) cleanBatch[key] = ok;
+        }
+        emitBatch(cleanBatch);
+      },
+    );
+  }
+
+  // Phase 5: Optional aggregator search fallback for niche tracks missing from QQ catalog.
   const allowSearch = options.allowSearchFallback ?? true;
   if (allowSearch && !options.signal?.aborted) {
-    const maxSearch = options.maxSearchFallback ?? 25;
+    const maxSearch = options.maxSearchFallback ?? 30;
     const remaining = deduped
       .filter((t) => !resolved.has(t.canonicalKey))
       .slice(0, maxSearch);

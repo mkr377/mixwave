@@ -57,9 +57,17 @@ function isMetingProxyCover(url: string | undefined): boolean {
   return /^https?:\/\/(?:api\.injahow\.cn|api\.qijieya\.cn)\/meting\/\?/i.test(url.trim());
 }
 
+let neteaseDetailBlockedUntil = 0;
+const NETEASE_DETAIL_COOLDOWN_MS = 5 * 60 * 1000;
+
+export function resetNeteaseSongDetailCircuit(): void {
+  neteaseDetailBlockedUntil = 0;
+}
+
 /**
  * Batch-resolve official high-res Netease CDN album artwork (`p1.music.126.net`)
- * using `/api/song/detail?ids=[...]` (50 tracks per request, ~110ms/batch).
+ * using `/api/song/detail?ids=[...]`. Automatically trips a cooldown circuit when
+ * Netease responds with anti-abuse code 405 / -462 so callers fall back immediately.
  */
 export async function fetchNeteaseSongDetailCovers(
   songIds: string[],
@@ -76,49 +84,48 @@ export async function fetchNeteaseSongDetailCovers(
   );
   const map = new Map<string, string>();
   if (uniqueIds.length === 0) return map;
+  if (Date.now() < neteaseDetailBlockedUntil) return map;
 
   const fetchImpl = resolveFetch(options.fetchImpl);
   const timeoutMs = Math.min(options.timeoutMs ?? 6000, 8000);
-  const batchSize = Math.max(1, Math.min(options.batchSize ?? 50, 100));
-  const maxBatches = options.maxBatches ?? 10;
+  const batchSize = Math.max(1, Math.min(options.batchSize ?? 100, 150));
+  const maxBatches = options.maxBatches ?? 6;
   const batches: string[][] = [];
   for (let i = 0; i < uniqueIds.length && batches.length < maxBatches; i += batchSize) {
     batches.push(uniqueIds.slice(i, i + batchSize));
   }
 
-  const concurrency = 2;
-  let cursor = 0;
-  const worker = async () => {
-    while (cursor < batches.length) {
-      const batch = batches[cursor];
-      cursor += 1;
-      try {
-        const payload = await fetchJsonSafe(
-          fetchImpl,
-          `https://music.163.com/api/song/detail?ids=[${batch.join(',')}]`,
-          { Referer: 'https://music.163.com/' },
-          timeoutMs,
-          options.signal,
-        );
-        const songs = asArray(asRecord(payload).songs);
-        for (const item of songs) {
-          const rec = asRecord(item);
-          const id = str(rec.id).trim();
-          const album = asRecord(rec.album ?? rec.al);
-          const pic = normalizeImageUrl(str(album.picUrl) || str(album.blurPicUrl));
-          if (id && pic) {
-            map.set(id, pic);
-          }
-        }
-      } catch {
-        // Ignore single batch failure and continue remaining batches.
+  // Serial batches reduce Netease 405 rate-limit hits; abort immediately on 405/-462.
+  for (const batch of batches) {
+    if (options.signal?.aborted || Date.now() < neteaseDetailBlockedUntil) break;
+    try {
+      const payload = await fetchJsonSafe(
+        fetchImpl,
+        `https://music.163.com/api/song/detail?ids=[${batch.join(',')}]`,
+        { Referer: 'https://music.163.com/' },
+        timeoutMs,
+        options.signal,
+      );
+      const root = asRecord(payload);
+      const code = Number(root.code ?? 200);
+      if (code === 405 || code === -462 || code === 406) {
+        neteaseDetailBlockedUntil = Date.now() + NETEASE_DETAIL_COOLDOWN_MS;
+        break;
       }
+      const songs = asArray(root.songs);
+      for (const item of songs) {
+        const rec = asRecord(item);
+        const id = str(rec.id).trim();
+        const album = asRecord(rec.album ?? rec.al);
+        const pic = normalizeImageUrl(str(album.picUrl) || str(album.blurPicUrl));
+        if (id && pic) {
+          map.set(id, pic);
+        }
+      }
+    } catch {
+      // Ignore single batch failure and allow downstream QQ batch fallback to cover it.
     }
-  };
-
-  await Promise.all(
-    Array.from({ length: Math.min(concurrency, batches.length) }, () => worker()),
-  );
+  }
   return map;
 }
 

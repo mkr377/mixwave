@@ -1,3 +1,5 @@
+export type CoverSizeHint = 'thumb' | 'card' | 'full';
+
 export function normalizeCoverUri(raw?: string | null): string | undefined {
   if (!raw) return undefined;
   const trimmed = raw.trim();
@@ -7,7 +9,8 @@ export function normalizeCoverUri(raw?: string | null): string | undefined {
   return undefined;
 }
 
-const METING_PIC_RE = /^https?:\/\/(?:api\.injahow\.cn|api\.qijieya\.cn)\/meting\/\?/i;
+const METING_PIC_RE =
+  /^https?:\/\/(?:(?:api\.injahow\.cn|api\.qijieya\.cn)\/meting\/\?|[^/]+\/(?:[^?]*\/)?meting\/\?(?=[^#]*\btype=pic\b))/i;
 
 /**
  * Public Meting pic proxy endpoints frequently rate-limit, return 404 XML, or time out.
@@ -18,6 +21,73 @@ export function isMetingPicUrl(raw?: string | null): boolean {
   const normalized = normalizeCoverUri(raw);
   if (!normalized) return false;
   return METING_PIC_RE.test(normalized);
+}
+
+/**
+ * Returns true for major direct artwork CDNs whose hosts should NOT be globally
+ * cooled down just because one thumbnail waited in a busy list queue.
+ */
+export function isMajorDirectCoverHost(raw?: string | null): boolean {
+  if (!raw) return false;
+  try {
+    const parsed = new URL(raw, 'http://127.0.0.1');
+    const target =
+      parsed.pathname === '/__proxy' && parsed.searchParams.get('url')
+        ? new URL(parsed.searchParams.get('url')!)
+        : parsed;
+    const host = target.hostname.toLowerCase();
+    return (
+      host.endsWith('.music.126.net') ||
+      host.endsWith('.kuwo.cn') ||
+      host.endsWith('.gtimg.cn') ||
+      host.endsWith('.qpic.cn') ||
+      host.endsWith('.hdslb.com')
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resize direct CDN artwork URLs according to UI slot size so Android Fresco
+ * never decodes dozens of 3000x3000 (36MB each) album bitmaps in a track list.
+ */
+export function applyCoverSizeHint(uri: string, sizeHint?: CoverSizeHint): string {
+  if (!sizeHint || !/^https?:\/\//i.test(uri)) return uri;
+  try {
+    const parsed = new URL(uri);
+    const host = parsed.hostname.toLowerCase();
+    if (host.endsWith('.music.126.net') && !parsed.searchParams.has('param')) {
+      const dim = sizeHint === 'thumb' ? '180y180' : sizeHint === 'card' ? '360y360' : '640y640';
+      parsed.searchParams.set('param', dim);
+      return parsed.toString();
+    }
+    if (host === 'y.gtimg.cn' && /\/T002R500x500M000/i.test(parsed.pathname)) {
+      if (sizeHint === 'thumb') {
+        parsed.pathname = parsed.pathname.replace(/\/T002R500x500M000/i, '/T002R150x150M000');
+        return parsed.toString();
+      }
+      if (sizeHint === 'card') {
+        parsed.pathname = parsed.pathname.replace(/\/T002R500x500M000/i, '/T002R300x300M000');
+        return parsed.toString();
+      }
+    }
+    if (
+      host.endsWith('.kuwo.cn') &&
+      !host.includes('.kwcdn.') &&
+      /\/star\/albumcover\/500\//i.test(parsed.pathname) &&
+      sizeHint === 'thumb'
+    ) {
+      parsed.pathname = parsed.pathname.replace(
+        /\/star\/albumcover\/500\//i,
+        '/star/albumcover/240/',
+      );
+      return parsed.toString();
+    }
+  } catch {
+    // Keep original URI if unparseable.
+  }
+  return uri;
 }
 
 /**

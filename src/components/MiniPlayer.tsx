@@ -80,6 +80,7 @@ export function MiniPlayer({ style }: MiniPlayerProps): React.ReactElement | nul
           <CoverImage
             uri={track.meta.coverUrl ?? libraryCoverUrl ?? downloadRecord?.coverUri ?? downloadRecord?.coverUrl}
             fallbackUris={fallbackCoverUris}
+            sizeHint="thumb"
             style={styles.cover}
             fallbackIcon="musical-notes"
             fallbackIconSize={20}

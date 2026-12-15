@@ -133,6 +133,7 @@ export function AddTracksPickerModal({
         />
         <CoverImage
           uri={item.meta.coverUrl}
+          sizeHint="thumb"
           style={styles.trackCover}
           fallbackIcon="musical-note"
           fallbackIconSize={16}
