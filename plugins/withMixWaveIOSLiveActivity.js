@@ -238,7 +238,10 @@ const withMixWaveIOSLiveActivity = (config) => {
     }
 
     // 3e. Ensure main target has Swift enabled and MediaPlayer/ActivityKit support
-    const mainConfigList = configLists[mainTarget.target.buildConfigurationList];
+    const mainNativeTarget = mainTarget.firstTarget || mainTarget.target;
+    const mainConfigList = mainNativeTarget
+      ? configLists[mainNativeTarget.buildConfigurationList]
+      : null;
     if (mainConfigList && Array.isArray(mainConfigList.buildConfigurations)) {
       for (const ref of mainConfigList.buildConfigurations) {
         const cfgObj = configurations[ref.value];
