@@ -4,8 +4,14 @@ import {
   PermissionsAndroid,
   Platform,
 } from 'react-native';
+import { useLibraryStore } from '../store/libraryStore';
 import { usePlayerStore } from '../store/playerStore';
+import { buildCoverCandidates } from '../utils/coverUrl';
 import { enrichMissingTrackCovers } from './coverEnrichService';
+import {
+  collectTrackCoverCandidates,
+  resolveVerifiedMediaCover,
+} from './mediaCoverResolver';
 import {
   playNext,
   playPrevious,
@@ -42,16 +48,8 @@ let notificationPermissionRequested = false;
 export function normalizeMediaCoverUrl(raw?: string): string {
   const trimmed = (raw ?? '').trim();
   if (!trimmed || /no_pic/i.test(trimmed)) return '';
-  if (trimmed.startsWith('file://') || trimmed.startsWith('data:image')) {
-    return trimmed;
-  }
-  const withProto = trimmed.startsWith('//') ? `https:${trimmed}` : trimmed;
-  if (!/^https?:\/\//i.test(withProto)) return '';
-  const kuwoMatch = /^https?:\/\/([^/]+)\.kwcdn\.kuwo\.cn(\/.*)$/i.exec(withProto);
-  if (kuwoMatch) {
-    return `https://${kuwoMatch[1]}.kuwo.cn${kuwoMatch[2]}`;
-  }
-  return withProto.replace(/^http:\/\//i, 'https://');
+  const candidates = buildCoverCandidates(trimmed);
+  return candidates[0] ?? '';
 }
 
 function getNativeModule(): NativeAndroidMediaModule | null {
@@ -96,6 +94,9 @@ export function startAndroidMediaSessionLifecycle(): () => void {
   let lastDurationMs = -1;
   let lastProgressPushAt = 0;
 
+  let activeResolveSignature = '';
+  const verifiedCoverByTrack = new Map<string, string>();
+
   const pushState = (force = false) => {
     const state = usePlayerStore.getState();
     const track = state.currentTrack;
@@ -106,6 +107,7 @@ export function startAndroidMediaSessionLifecycle(): () => void {
         lastCoverUrl = '';
         lastPlaying = null;
         lastDurationMs = -1;
+        activeResolveSignature = '';
         try {
           nativeModule.clearNowPlaying();
         } catch {
@@ -115,9 +117,26 @@ export function startAndroidMediaSessionLifecycle(): () => void {
       return;
     }
 
-    const coverUrl = normalizeMediaCoverUrl(track.meta.coverUrl);
-    if (!coverUrl) {
+    const candidates = collectTrackCoverCandidates(track);
+    if (candidates.length === 0) {
       void enrichMissingTrackCovers([track], 1);
+    }
+
+    const verifiedCover = verifiedCoverByTrack.get(track.canonicalKey);
+    const coverUrl = verifiedCover ?? candidates[0] ?? '';
+
+    const resolveSignature = `${track.canonicalKey}::${candidates[0] ?? ''}`;
+    if (candidates.length > 0 && !verifiedCover && activeResolveSignature !== resolveSignature) {
+      activeResolveSignature = resolveSignature;
+      const targetKey = track.canonicalKey;
+      void resolveVerifiedMediaCover(track, { wantInlineDataUri: false }).then((resolved) => {
+        const best = resolved?.localUri ?? resolved?.url;
+        if (!best) return;
+        verifiedCoverByTrack.set(targetKey, best);
+        if (usePlayerStore.getState().currentTrack?.canonicalKey === targetKey) {
+          pushState(true);
+        }
+      });
     }
 
     const durationMs = Math.max(
@@ -168,6 +187,13 @@ export function startAndroidMediaSessionLifecycle(): () => void {
     pushState(false);
   });
 
+  const unsubscribeLibrary = useLibraryStore.subscribe(() => {
+    const current = usePlayerStore.getState().currentTrack;
+    if (current && !verifiedCoverByTrack.has(current.canonicalKey)) {
+      pushState(false);
+    }
+  });
+
   const emitter = new NativeEventEmitter(nativeModule as never);
   const remoteSub = emitter.addListener(
     'onAndroidMediaCommand',
@@ -208,6 +234,7 @@ export function startAndroidMediaSessionLifecycle(): () => void {
 
   return () => {
     unsubscribeStore();
+    unsubscribeLibrary();
     remoteSub.remove();
   };
 }

@@ -1,7 +1,11 @@
 import { NativeEventEmitter, NativeModules, Platform } from 'react-native';
+import { useLibraryStore } from '../store/libraryStore';
 import { usePlayerStore } from '../store/playerStore';
-import { normalizeMediaCoverUrl } from './androidMediaSessionService';
 import { enrichMissingTrackCovers } from './coverEnrichService';
+import {
+  collectTrackCoverCandidates,
+  resolveVerifiedMediaCover,
+} from './mediaCoverResolver';
 import {
   playNext,
   playPrevious,
@@ -33,6 +37,7 @@ interface RemoteCommandEvent {
 }
 
 const PROGRESS_THROTTLE_MS = 2000;
+const INLINE_COVER_PROGRESS_THROTTLE_MS = 5000;
 
 function getNativeModule(): NativeLiveActivityModule | null {
   if (Platform.OS !== 'ios') return null;
@@ -57,6 +62,9 @@ export function startIOSLiveActivityLifecycle(): () => void {
   let lastDurationSec = -1;
   let lastProgressPushAt = 0;
 
+  let activeResolveSignature = '';
+  const verifiedCoverByTrack = new Map<string, string>();
+
   const pushState = (force = false) => {
     const state = usePlayerStore.getState();
     const track = state.currentTrack;
@@ -67,6 +75,7 @@ export function startIOSLiveActivityLifecycle(): () => void {
         lastCoverUrl = '';
         lastPlaying = null;
         lastDurationSec = -1;
+        activeResolveSignature = '';
         try {
           nativeModule.endActivity();
         } catch {
@@ -76,14 +85,35 @@ export function startIOSLiveActivityLifecycle(): () => void {
       return;
     }
 
-    const coverUrl = normalizeMediaCoverUrl(track.meta.coverUrl);
-    if (!coverUrl) {
+    const candidates = collectTrackCoverCandidates(track);
+    if (candidates.length === 0) {
       void enrichMissingTrackCovers([track], 1);
     }
+
+    const verifiedCover = verifiedCoverByTrack.get(track.canonicalKey);
+    const coverUrl = verifiedCover ?? candidates[0] ?? '';
+
+    const resolveSignature = `${track.canonicalKey}::${candidates[0] ?? ''}`;
+    if (candidates.length > 0 && !verifiedCover && activeResolveSignature !== resolveSignature) {
+      activeResolveSignature = resolveSignature;
+      const targetKey = track.canonicalKey;
+      void resolveVerifiedMediaCover(track, { wantInlineDataUri: true }).then((resolved) => {
+        const best = resolved?.dataUri ?? resolved?.localUri ?? resolved?.url;
+        if (!best) return;
+        verifiedCoverByTrack.set(targetKey, best);
+        if (usePlayerStore.getState().currentTrack?.canonicalKey === targetKey) {
+          pushState(true);
+        }
+      });
+    }
+
     const durationMs = state.durationMs > 0 ? state.durationMs : track.meta.durationMs;
     const durationSec = Math.max(0, Math.round(durationMs / 1000));
     const positionSec = Math.max(0, Math.floor(state.positionMs / 1000));
     const now = Date.now();
+    const throttleMs = coverUrl.startsWith('data:image')
+      ? INLINE_COVER_PROGRESS_THROTTLE_MS
+      : PROGRESS_THROTTLE_MS;
 
     const metaChanged =
       force ||
@@ -92,7 +122,7 @@ export function startIOSLiveActivityLifecycle(): () => void {
       state.isPlaying !== lastPlaying ||
       Math.abs(durationSec - lastDurationSec) >= 2;
 
-    if (!metaChanged && now - lastProgressPushAt < PROGRESS_THROTTLE_MS) {
+    if (!metaChanged && now - lastProgressPushAt < throttleMs) {
       return;
     }
 
@@ -120,6 +150,13 @@ export function startIOSLiveActivityLifecycle(): () => void {
 
   const unsubscribeStore = usePlayerStore.subscribe(() => {
     pushState(false);
+  });
+
+  const unsubscribeLibrary = useLibraryStore.subscribe(() => {
+    const current = usePlayerStore.getState().currentTrack;
+    if (current && !verifiedCoverByTrack.has(current.canonicalKey)) {
+      pushState(false);
+    }
   });
 
   const emitter = new NativeEventEmitter(nativeModule as never);
@@ -162,6 +199,7 @@ export function startIOSLiveActivityLifecycle(): () => void {
 
   return () => {
     unsubscribeStore();
+    unsubscribeLibrary();
     remoteSub.remove();
   };
 }
