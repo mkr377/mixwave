@@ -8,6 +8,7 @@
     "android": "expo run:android",
     "ios": "expo run:ios",
     "ios:prebuild": "expo prebuild --platform ios --clean",
+    "ios:patch-ipa": "node scripts/patch-ios-ipa.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
