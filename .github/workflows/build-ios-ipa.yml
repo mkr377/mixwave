@@ -19,8 +19,6 @@ jobs:
   build-ios-ipa:
     runs-on: macos-15
     timeout-minutes: 45
-    permissions:
-      contents: write
 
     steps:
       - name: Checkout repository
@@ -84,17 +82,3 @@ jobs:
           name: MixWave-iOS-unsigned-ipa
           path: ios/build/MixWave-iOS-unsigned.ipa
           retention-days: 30
-
-      - name: Publish IPA to GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          TAG="${GITHUB_REF_NAME}"
-          if [[ "$GITHUB_REF_TYPE" != "tag" ]]; then
-            TAG="ios-latest"
-          fi
-          gh release create "$TAG" ios/build/MixWave-iOS-unsigned.ipa \
-            --title "MixWave iOS ($TAG)" \
-            --notes "Unsigned iOS IPA with Dynamic Island & Now Playing support (commit ${GITHUB_SHA::7})." \
-            --clobber || \
-          gh release upload "$TAG" ios/build/MixWave-iOS-unsigned.ipa --clobber
