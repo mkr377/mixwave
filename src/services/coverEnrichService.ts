@@ -13,10 +13,11 @@ function normalizePicUrl(raw: string): string | undefined {
   if (/no_pic/i.test(trimmed)) return undefined;
   if (trimmed.startsWith('//')) return `https:${trimmed}`;
   if (!/^https?:\/\//i.test(trimmed)) return undefined;
-  if (/^https:\/\/[^/]*kwcdn\.kuwo\.cn\//i.test(trimmed)) {
-    return trimmed.replace(/^https:\/\//i, 'http://');
+  const kuwoMatch = /^https?:\/\/([^/]+)\.kwcdn\.kuwo\.cn(\/.*)$/i.exec(trimmed);
+  if (kuwoMatch) {
+    return `https://${kuwoMatch[1]}.kuwo.cn${kuwoMatch[2]}`;
   }
-  return trimmed;
+  return trimmed.replace(/^http:\/\//i, 'https://');
 }
 
 async function fetchKuwoCover(rid: string): Promise<string | undefined> {

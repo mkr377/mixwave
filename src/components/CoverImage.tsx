@@ -67,18 +67,29 @@ export function buildCoverCandidates(
   };
 
   for (const item of rawList) {
-    // On web, *.kwcdn.kuwo.cn fails HTTPS TLS cert validation; try http via local proxy directly.
-    const isKuwoHttps = /^https:\/\/[^/]*kwcdn\.kuwo\.cn\//i.test(item);
-    if (Platform.OS === 'web' && isKuwoHttps) {
+    // *.kwcdn.kuwo.cn fails HTTPS TLS cert validation, while *.kuwo.cn serves
+    // the exact same album art over valid HTTPS (critical under iOS ATS / LiveContainer).
+    const kuwoMatch = /^https?:\/\/([^/]+)\.kwcdn\.kuwo\.cn(\/.*)$/i.exec(item);
+    if (kuwoMatch) {
+      const sub = kuwoMatch[1];
+      const pathPart = kuwoMatch[2];
+      const validHttps = `https://${sub}.kuwo.cn${pathPart}`;
+      const img4Https = `https://img4.kuwo.cn${pathPart}`;
       const httpUrl = item.replace(/^https:\/\//i, 'http://');
-      pushUnique(buildWebProxyUrl(httpUrl));
+      pushUnique(validHttps);
+      if (sub.toLowerCase() !== 'img4') {
+        pushUnique(img4Https);
+      }
+      if (Platform.OS === 'web') {
+        pushUnique(buildWebProxyUrl(validHttps));
+        pushUnique(buildWebProxyUrl(httpUrl));
+      }
       pushUnique(httpUrl);
-      pushUnique(item);
       continue;
     }
 
-    pushUnique(item);
     if (Platform.OS === 'web') {
+      pushUnique(item);
       pushUnique(buildWebProxyUrl(item));
       if (/^http:\/\//i.test(item)) {
         const httpsUrl = item.replace(/^http:\/\//i, 'https://');
@@ -86,7 +97,11 @@ export function buildCoverCandidates(
         pushUnique(buildWebProxyUrl(httpsUrl));
       }
     } else if (/^http:\/\//i.test(item)) {
+      // On native (especially iOS / LiveContainer ATS), always prefer HTTPS first.
       pushUnique(item.replace(/^http:\/\//i, 'https://'));
+      pushUnique(item);
+    } else {
+      pushUnique(item);
     }
   }
 

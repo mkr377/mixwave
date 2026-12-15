@@ -192,6 +192,23 @@ export default function LibraryScreen(): React.ReactElement {
   }, [recentTracks]);
 
   useEffect(() => {
+    const missingFavs = favorites.filter((t) => !t.meta.coverUrl);
+    if (missingFavs.length > 0) {
+      void enrichMissingTrackCovers(missingFavs, 20);
+    }
+  }, [favorites]);
+
+  useEffect(() => {
+    if (!expandedPlaylistId) return;
+    const pl = playlists.find((p) => p.id === expandedPlaylistId);
+    if (!pl) return;
+    const missing = pl.tracks.filter((t) => !t.meta.coverUrl);
+    if (missing.length > 0) {
+      void enrichMissingTrackCovers(missing, 20);
+    }
+  }, [expandedPlaylistId, playlists]);
+
+  useEffect(() => {
     const missing = downloadRecords
       .filter((r) => !r.coverUrl && !libraryCoverMap.has(r.canonicalKey))
       .map((r) => trackFromDownloadRecord(r));

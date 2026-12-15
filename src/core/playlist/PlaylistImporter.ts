@@ -42,8 +42,9 @@ function normalizeImageUrl(url: string | undefined): string | undefined {
   if (!url) return undefined;
   const trimmed = url.trim();
   if (!/^https?:\/\//i.test(trimmed)) return undefined;
-  if (/kwcdn\.kuwo\.cn/i.test(trimmed)) {
-    return trimmed.replace(/^https:\/\//i, 'http://');
+  const kuwoMatch = /^https?:\/\/([^/]+)\.kwcdn\.kuwo\.cn(\/.*)$/i.exec(trimmed);
+  if (kuwoMatch) {
+    return `https://${kuwoMatch[1]}.kuwo.cn${kuwoMatch[2]}`;
   }
   return trimmed.replace(/^http:\/\//i, 'https://');
 }
