@@ -6,6 +6,7 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { ThemeProvider, useTheme } from '../src/theme';
 import { setPlaybackFailureHandler } from '../src/services/playbackService';
 import { startAutoSyncLifecycle } from '../src/services/syncService';
+import { startAndroidMediaSessionLifecycle } from '../src/services/androidMediaSessionService';
 import { startIOSLiveActivityLifecycle } from '../src/services/iosLiveActivityService';
 import { startDesktopTaskbarLifecycle } from '../src/services/desktopTaskbarService';
 import { initWebRuntime } from '../src/platform/webRuntime';
@@ -24,10 +25,12 @@ function RootNavigator(): React.ReactElement {
       );
     });
     const stopSync = startAutoSyncLifecycle();
+    const stopAndroidMedia = startAndroidMediaSessionLifecycle();
     const stopIOSLiveActivity = startIOSLiveActivityLifecycle();
     const stopDesktopTaskbar = startDesktopTaskbarLifecycle();
     return () => {
       stopSync();
+      stopAndroidMedia();
       stopIOSLiveActivity();
       stopDesktopTaskbar();
       setPlaybackFailureHandler(null);

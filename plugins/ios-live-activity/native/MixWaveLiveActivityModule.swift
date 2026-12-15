@@ -17,8 +17,15 @@ class MixWaveLiveActivityModule: RCTEventEmitter {
   private var cachedCoverUrl: String = ""
   private var cachedArtwork: MPMediaItemArtwork?
   private var cachedCoverFileName: String = ""
+  private var cachedCoverThumbData: Data?
   private var coverTask: URLSessionDataTask?
+  private var coverRequestGeneration: UInt64 = 0
+  private var lastFailedCoverUrl: String = ""
+  private var lastFailedCoverAt: TimeInterval = 0
   private var latestPayload: [String: Any] = [:]
+
+  private static let coverRetryCooldownSec: TimeInterval = 5.0
+  private static let maxInlineThumbBytes: Int = 1800
 
   override init() {
     super.init()
@@ -122,13 +129,15 @@ class MixWaveLiveActivityModule: RCTEventEmitter {
       self.registerRemoteCommands()
       self.activatePlaybackAudioSession()
       self.latestPayload = dict
-      self.applyNowPlayingInfo(dict)
-      self.updateLiveActivityIfAvailable(dict)
 
       let coverUrl = (dict["coverUrl"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-      if coverUrl != self.cachedCoverUrl {
+      let shouldFetchCover = self.shouldFetchCover(for: coverUrl)
+      if shouldFetchCover {
         self.fetchAndCacheCover(coverUrl)
       }
+
+      self.applyNowPlayingInfo(dict)
+      self.updateLiveActivityIfAvailable(dict)
     }
   }
 
@@ -136,10 +145,32 @@ class MixWaveLiveActivityModule: RCTEventEmitter {
   func endActivity() {
     DispatchQueue.main.async { [weak self] in
       self?.coverTask?.cancel()
+      self?.coverRequestGeneration &+= 1
       self?.latestPayload = [:]
+      self?.cachedCoverUrl = ""
+      self?.cachedArtwork = nil
+      self?.cachedCoverFileName = ""
+      self?.cachedCoverThumbData = nil
       MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
       self?.endLiveActivityIfAvailable()
     }
+  }
+
+  private func shouldFetchCover(for rawUrl: String) -> Bool {
+    if rawUrl.isEmpty {
+      return !cachedCoverUrl.isEmpty || cachedArtwork != nil || cachedCoverThumbData != nil
+    }
+    if rawUrl != cachedCoverUrl {
+      return true
+    }
+    if cachedArtwork != nil || cachedCoverThumbData != nil {
+      return false
+    }
+    if rawUrl == lastFailedCoverUrl {
+      let elapsed = Date().timeIntervalSince1970 - lastFailedCoverAt
+      return elapsed >= Self.coverRetryCooldownSec
+    }
+    return false
   }
 
   private func applyNowPlayingInfo(_ dict: [String: Any]) {
@@ -171,15 +202,54 @@ class MixWaveLiveActivityModule: RCTEventEmitter {
     center.playbackState = isPlaying ? .playing : .paused
   }
 
-  private func fetchAndCacheCover(_ rawUrl: String) {
-    coverTask?.cancel()
-    cachedCoverUrl = rawUrl
-    cachedArtwork = nil
-    cachedCoverFileName = ""
+  private func normalizeCoverUrl(_ rawUrl: String) -> String {
+    var trimmed = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.hasPrefix("//") {
+      trimmed = "https:" + trimmed
+    }
+    if let regex = try? NSRegularExpression(
+      pattern: "^https?://([^/]+)\\.kwcdn\\.kuwo\\.cn(/.*)$",
+      options: [.caseInsensitive]
+    ) {
+      let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+      if let match = regex.firstMatch(in: trimmed, options: [], range: range),
+         let subRange = Range(match.range(at: 1), in: trimmed),
+         let pathRange = Range(match.range(at: 2), in: trimmed) {
+        return "https://\(trimmed[subRange]).kuwo.cn\(trimmed[pathRange])"
+      }
+    }
+    return trimmed
+  }
 
-    guard !rawUrl.isEmpty, let url = URL(string: rawUrl) else { return }
+  private func buildCandidateUrls(_ rawUrl: String) -> [URL] {
+    let normalized = normalizeCoverUrl(rawUrl)
+    var strings: [String] = [normalized]
+    if normalized.lowercased().hasPrefix("http://") {
+      strings.append("https://" + String(normalized.dropFirst(7)))
+    } else if normalized.lowercased().hasPrefix("https://") {
+      strings.append("http://" + String(normalized.dropFirst(8)))
+    }
 
+    var urls: [URL] = []
+    for item in strings {
+      if let direct = URL(string: item) {
+        if !urls.contains(direct) { urls.append(direct) }
+      } else if let encoded = item.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+                let parsed = URL(string: encoded),
+                !urls.contains(parsed) {
+        urls.append(parsed)
+      }
+    }
+    return urls
+  }
+
+  private func makeCoverRequest(url: URL) -> URLRequest {
     var request = URLRequest(url: url, timeoutInterval: 10)
+    request.setValue(
+      "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+      forHTTPHeaderField: "User-Agent"
+    )
+    request.setValue("image/png,image/jpeg,image/webp,image/*;q=0.8,*/*;q=0.5", forHTTPHeaderField: "Accept")
     if let host = url.host?.lowercased() {
       if host.hasSuffix("kuwo.cn") {
         request.setValue("https://www.kuwo.cn/", forHTTPHeaderField: "Referer")
@@ -187,35 +257,163 @@ class MixWaveLiveActivityModule: RCTEventEmitter {
         request.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
       } else if host.hasSuffix("gtimg.cn") || host.hasSuffix("qq.com") {
         request.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+      } else if host.hasSuffix("kugou.com") {
+        request.setValue("https://www.kugou.com/", forHTTPHeaderField: "Referer")
+      } else if host.hasSuffix("migu.cn") {
+        request.setValue("https://music.migu.cn/", forHTTPHeaderField: "Referer")
+      }
+    }
+    return request
+  }
+
+  private func fetchAndCacheCover(_ rawUrl: String) {
+    coverTask?.cancel()
+    coverRequestGeneration &+= 1
+    let generation = coverRequestGeneration
+
+    if rawUrl != cachedCoverUrl {
+      cachedCoverUrl = rawUrl
+      cachedArtwork = nil
+      cachedCoverFileName = ""
+      cachedCoverThumbData = nil
+    }
+
+    guard !rawUrl.isEmpty else { return }
+
+    // Support local file:// and data:image URIs directly.
+    if rawUrl.hasPrefix("file://"), let fileUrl = URL(string: rawUrl) {
+      DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        guard let self = self else { return }
+        if let image = UIImage(contentsOfFile: fileUrl.path) {
+          self.finishCoverImage(image, rawUrl: rawUrl, generation: generation)
+        } else {
+          self.markCoverLoadFailed(rawUrl: rawUrl, generation: generation)
+        }
+      }
+      return
+    }
+
+    if rawUrl.hasPrefix("data:image"), let commaIdx = rawUrl.firstIndex(of: ",") {
+      let base64 = String(rawUrl[rawUrl.index(after: commaIdx)...])
+      if let data = Data(base64Encoded: base64), let image = UIImage(data: data) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+          self?.finishCoverImage(image, rawUrl: rawUrl, generation: generation)
+        }
+        return
       }
     }
 
-    coverTask = URLSession.shared.dataTask(with: request) { [weak self] data, _, _ in
-      guard let self = self, let data = data, let image = UIImage(data: data) else { return }
-      let artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
-      let savedFileName = self.saveSharedCover(image: image, sourceUrl: rawUrl)
+    let candidates = buildCandidateUrls(rawUrl)
+    guard !candidates.isEmpty else {
+      markCoverLoadFailed(rawUrl: rawUrl, generation: generation)
+      return
+    }
 
+    downloadCoverCandidate(candidates: candidates, index: 0, rawUrl: rawUrl, generation: generation)
+  }
+
+  private func downloadCoverCandidate(
+    candidates: [URL],
+    index: Int,
+    rawUrl: String,
+    generation: UInt64
+  ) {
+    guard index < candidates.count else {
+      markCoverLoadFailed(rawUrl: rawUrl, generation: generation)
+      return
+    }
+
+    let request = makeCoverRequest(url: candidates[index])
+    let task = URLSession.shared.dataTask(with: request) { [weak self] data, response, _ in
+      guard let self = self else { return }
+      let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 200
+      if (200...299).contains(statusCode), let data = data, let image = UIImage(data: data) {
+        self.finishCoverImage(image, rawUrl: rawUrl, generation: generation)
+        return
+      }
       DispatchQueue.main.async {
-        guard self.cachedCoverUrl == rawUrl else { return }
-        self.cachedArtwork = artwork
-        self.cachedCoverFileName = savedFileName
-        if !self.latestPayload.isEmpty {
-          self.applyNowPlayingInfo(self.latestPayload)
-          self.updateLiveActivityIfAvailable(self.latestPayload)
+        guard self.coverRequestGeneration == generation, self.cachedCoverUrl == rawUrl else { return }
+        self.downloadCoverCandidate(
+          candidates: candidates,
+          index: index + 1,
+          rawUrl: rawUrl,
+          generation: generation
+        )
+      }
+    }
+    coverTask = task
+    task.resume()
+  }
+
+  private func finishCoverImage(_ image: UIImage, rawUrl: String, generation: UInt64) {
+    let artworkImage = renderSquareImage(image, side: 512)
+    let artwork = MPMediaItemArtwork(boundsSize: artworkImage.size) { _ in artworkImage }
+    let savedFileName = saveSharedCover(image: artworkImage, sourceUrl: rawUrl)
+    let inlineThumb = makeInlineLiveCoverData(image: artworkImage)
+
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self else { return }
+      guard self.coverRequestGeneration == generation, self.cachedCoverUrl == rawUrl else { return }
+      self.cachedArtwork = artwork
+      self.cachedCoverFileName = savedFileName
+      self.cachedCoverThumbData = inlineThumb
+      self.lastFailedCoverUrl = ""
+      self.lastFailedCoverAt = 0
+      if !self.latestPayload.isEmpty {
+        self.applyNowPlayingInfo(self.latestPayload)
+        self.updateLiveActivityIfAvailable(self.latestPayload)
+      }
+    }
+  }
+
+  private func markCoverLoadFailed(rawUrl: String, generation: UInt64) {
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self else { return }
+      guard self.coverRequestGeneration == generation, self.cachedCoverUrl == rawUrl else { return }
+      self.lastFailedCoverUrl = rawUrl
+      self.lastFailedCoverAt = Date().timeIntervalSince1970
+    }
+  }
+
+  private func renderSquareImage(_ image: UIImage, side: CGFloat) -> UIImage {
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 1.0
+    format.opaque = true
+    let targetSize = CGSize(width: side, height: side)
+    let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
+    return renderer.image { _ in
+      let srcSize = image.size
+      guard srcSize.width > 0, srcSize.height > 0 else {
+        image.draw(in: CGRect(origin: .zero, size: targetSize))
+        return
+      }
+      let scale = max(side / srcSize.width, side / srcSize.height)
+      let drawW = srcSize.width * scale
+      let drawH = srcSize.height * scale
+      let origin = CGPoint(x: (side - drawW) / 2.0, y: (side - drawH) / 2.0)
+      image.draw(in: CGRect(origin: origin, size: CGSize(width: drawW, height: drawH)))
+    }
+  }
+
+  private func makeInlineLiveCoverData(image: UIImage) -> Data? {
+    let candidateSizes: [CGFloat] = [56, 44, 36]
+    let qualities: [CGFloat] = [0.42, 0.30, 0.20]
+    for side in candidateSizes {
+      let scaled = renderSquareImage(image, side: side)
+      for quality in qualities {
+        if let data = scaled.jpegData(compressionQuality: quality),
+           data.count <= Self.maxInlineThumbBytes {
+          return data
         }
       }
     }
-    coverTask?.resume()
+    return nil
   }
 
   private func saveSharedCover(image: UIImage, sourceUrl: String) -> String {
     #if canImport(ActivityKit)
     guard let container = MixWaveSharedContainer.directoryURL else { return "" }
-    let targetSize = CGSize(width: 160, height: 160)
-    let renderer = UIGraphicsImageRenderer(size: targetSize)
-    let resized = renderer.image { _ in
-      image.draw(in: CGRect(origin: .zero, size: targetSize))
-    }
+    let resized = renderSquareImage(image, side: 160)
     guard let jpegData = resized.jpegData(compressionQuality: 0.78) else { return "" }
     let fileName = "live_cover_\(abs(sourceUrl.hashValue)).jpg"
     let fileURL = container.appendingPathComponent(fileName)
@@ -256,13 +454,20 @@ class MixWaveLiveActivityModule: RCTEventEmitter {
         progress: progress,
         elapsedSeconds: elapsed,
         durationSeconds: duration,
-        coverFileName: cachedCoverFileName
+        coverFileName: cachedCoverFileName,
+        coverThumbData: cachedCoverThumbData
       )
       let content = ActivityContent(state: state, staleDate: nil)
 
-      if let existing = Activity<MixWaveActivityAttributes>.activities.first {
+      let activities = Activity<MixWaveActivityAttributes>.activities
+      if let existing = activities.first {
         Task {
           await existing.update(content)
+          if activities.count > 1 {
+            for extra in activities.dropFirst() {
+              await extra.end(nil, dismissalPolicy: .immediate)
+            }
+          }
         }
       } else {
         let attributes = MixWaveActivityAttributes(trackKey: trackKey)

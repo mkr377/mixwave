@@ -1,5 +1,7 @@
 import { NativeEventEmitter, NativeModules, Platform } from 'react-native';
 import { usePlayerStore } from '../store/playerStore';
+import { normalizeMediaCoverUrl } from './androidMediaSessionService';
+import { enrichMissingTrackCovers } from './coverEnrichService';
 import {
   playNext,
   playPrevious,
@@ -74,7 +76,10 @@ export function startIOSLiveActivityLifecycle(): () => void {
       return;
     }
 
-    const coverUrl = track.meta.coverUrl ?? '';
+    const coverUrl = normalizeMediaCoverUrl(track.meta.coverUrl);
+    if (!coverUrl) {
+      void enrichMissingTrackCovers([track], 1);
+    }
     const durationMs = state.durationMs > 0 ? state.durationMs : track.meta.durationMs;
     const durationSec = Math.max(0, Math.round(durationMs / 1000));
     const positionSec = Math.max(0, Math.floor(state.positionMs / 1000));

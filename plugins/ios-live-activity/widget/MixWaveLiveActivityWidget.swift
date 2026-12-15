@@ -5,12 +5,19 @@ import WidgetKit
 @available(iOS 16.2, *)
 private struct CoverThumbnailView: View {
   let fileName: String
+  let thumbData: Data?
   let size: CGFloat
   let cornerRadius: CGFloat
 
   private var uiImage: UIImage? {
-    guard let url = MixWaveSharedContainer.coverFileURL(for: fileName) else { return nil }
-    return UIImage(contentsOfFile: url.path)
+    if let url = MixWaveSharedContainer.coverFileURL(for: fileName),
+       let diskImage = UIImage(contentsOfFile: url.path) {
+      return diskImage
+    }
+    if let data = thumbData, let inlineImage = UIImage(data: data) {
+      return inlineImage
+    }
+    return nil
   }
 
   var body: some View {
@@ -53,6 +60,7 @@ struct MixWaveLiveActivityWidget: Widget {
         HStack(spacing: 12) {
           CoverThumbnailView(
             fileName: context.state.coverFileName,
+            thumbData: context.state.coverThumbData,
             size: 46,
             cornerRadius: 10
           )
@@ -94,6 +102,7 @@ struct MixWaveLiveActivityWidget: Widget {
         DynamicIslandExpandedRegion(.leading) {
           CoverThumbnailView(
             fileName: context.state.coverFileName,
+            thumbData: context.state.coverThumbData,
             size: 50,
             cornerRadius: 12
           )
@@ -142,6 +151,7 @@ struct MixWaveLiveActivityWidget: Widget {
       } compactLeading: {
         CoverThumbnailView(
           fileName: context.state.coverFileName,
+          thumbData: context.state.coverThumbData,
           size: 22,
           cornerRadius: 6
         )
@@ -152,6 +162,7 @@ struct MixWaveLiveActivityWidget: Widget {
       } minimal: {
         CoverThumbnailView(
           fileName: context.state.coverFileName,
+          thumbData: context.state.coverThumbData,
           size: 22,
           cornerRadius: 11
         )
