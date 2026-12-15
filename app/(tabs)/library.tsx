@@ -2063,6 +2063,9 @@ export default function LibraryScreen(): React.ReactElement {
               title="我喜欢的音乐"
               tracks={favorites}
               currentTrackKey={currentTrack?.canonicalKey}
+              onPlayTrack={(track) => {
+                void playTrack(track, favorites);
+              }}
               onReorder={(from, to) => {
                 reorderFavorite(from, to);
                 useSyncStore.getState().markDirty(`favorites:reorder:${Date.now()}`);
@@ -2079,6 +2082,9 @@ export default function LibraryScreen(): React.ReactElement {
             title={pl.name}
             tracks={pl.tracks}
             currentTrackKey={currentTrack?.canonicalKey}
+            onPlayTrack={(track) => {
+              void playTrack(track, pl.tracks);
+            }}
             onReorder={(from, to) => {
               reorderPlaylistTrack(pl.id, from, to);
               useSyncStore.getState().markDirty(`playlist:${pl.id}:reorder:${Date.now()}`);

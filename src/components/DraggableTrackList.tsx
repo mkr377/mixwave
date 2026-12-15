@@ -19,6 +19,7 @@ import { Ionicons } from '@expo/vector-icons';
 import type { UnifiedTrack } from '../core/models';
 import { useTheme } from '../theme';
 import { radii, spacing, typeScale } from '../theme/tokens';
+import { TapFeedbackOverlay, useTapFeedback } from './TapFeedback';
 
 const ROW_HEIGHT = 58;
 const LIST_PADDING_TOP = 8;
@@ -31,6 +32,7 @@ export interface ReorderTracksModalProps {
   tracks: UnifiedTrack[];
   currentTrackKey?: string;
   onReorder: (fromIndex: number, toIndex: number) => void;
+  onPlayTrack?: (track: UnifiedTrack, index: number) => void;
   onClose: () => void;
 }
 
@@ -46,6 +48,7 @@ interface DraggableRowProps {
   onDragMove: (pageY: number) => void;
   onDragEnd: () => void;
   onPinToTop: (index: number) => void;
+  onPlayTrack?: (track: UnifiedTrack, index: number) => void;
 }
 
 const DraggableRow = React.memo(function DraggableRow({
@@ -60,8 +63,10 @@ const DraggableRow = React.memo(function DraggableRow({
   onDragMove,
   onDragEnd,
   onPinToTop,
+  onPlayTrack,
 }: DraggableRowProps): React.ReactElement {
   const { colors } = useTheme();
+  const { opacity: tapOpacity, overlayColor: tapOverlayColor, triggerTap } = useTapFeedback();
   const shiftAnim = useRef(new Animated.Value(0)).current;
   const prevShiftToRef = useRef(0);
 
@@ -160,28 +165,43 @@ const DraggableRow = React.memo(function DraggableRow({
         },
       ]}
     >
-      <View style={styles.indexBadge}>
-        {isCurrent ? (
-          <Ionicons name="musical-notes" size={15} color={colors.accentText} />
-        ) : (
-          <Text allowFontScaling style={[styles.indexText, { color: colors.label3 }]}>
-            {index + 1}
-          </Text>
-        )}
-      </View>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`播放 ${track.meta.title}`}
+        disabled={!onPlayTrack || isDraggingAny}
+        onPress={() => {
+          if (!onPlayTrack || isDraggingAny) return;
+          triggerTap();
+          onPlayTrack(track, index);
+        }}
+        style={[
+          styles.mainPress,
+          Platform.OS === 'web' && onPlayTrack ? ({ cursor: 'pointer' } as never) : null,
+        ]}
+      >
+        <View style={styles.indexBadge}>
+          {isCurrent ? (
+            <Ionicons name="musical-notes" size={15} color={colors.accentText} />
+          ) : (
+            <Text allowFontScaling style={[styles.indexText, { color: colors.label3 }]}>
+              {index + 1}
+            </Text>
+          )}
+        </View>
 
-      <View style={styles.info}>
-        <Text
-          allowFontScaling
-          numberOfLines={1}
-          style={[styles.title, { color: isCurrent ? colors.accentText : colors.label }]}
-        >
-          {track.meta.title}
-        </Text>
-        <Text allowFontScaling numberOfLines={1} style={[styles.subtitle, { color: colors.label2 }]}>
-          {artistText}
-        </Text>
-      </View>
+        <View style={styles.info}>
+          <Text
+            allowFontScaling
+            numberOfLines={1}
+            style={[styles.title, { color: isCurrent ? colors.accentText : colors.label }]}
+          >
+            {track.meta.title}
+          </Text>
+          <Text allowFontScaling numberOfLines={1} style={[styles.subtitle, { color: colors.label2 }]}>
+            {artistText}
+          </Text>
+        </View>
+      </Pressable>
 
       <Pressable
         accessibilityRole="button"
@@ -215,6 +235,7 @@ const DraggableRow = React.memo(function DraggableRow({
       >
         <Ionicons name="reorder-three-outline" size={24} color={colors.label2} />
       </View>
+      <TapFeedbackOverlay opacity={tapOpacity} color={tapOverlayColor} />
     </Animated.View>
   );
 });
@@ -230,6 +251,7 @@ export function ReorderTracksModal({
   tracks,
   currentTrackKey,
   onReorder,
+  onPlayTrack,
   onClose,
 }: ReorderTracksModalProps): React.ReactElement {
   const { colors } = useTheme();
@@ -271,6 +293,8 @@ export function ReorderTracksModal({
   tracksRef.current = tracks;
   const onReorderRef = useRef(onReorder);
   onReorderRef.current = onReorder;
+  const onPlayTrackRef = useRef(onPlayTrack);
+  onPlayTrackRef.current = onPlayTrack;
 
   const clearGrabTimer = useCallback(() => {
     if (grabTimerRef.current) {
@@ -375,6 +399,10 @@ export function ReorderTracksModal({
     onReorderRef.current(idx, 0);
   }, []);
 
+  const handlePlayTrack = useCallback((track: UnifiedTrack, idx: number) => {
+    onPlayTrackRef.current?.(track, idx);
+  }, []);
+
   const getItemLayout = useCallback(
     (_data: ArrayLike<UnifiedTrack> | null | undefined, index: number) => ({
       length: ROW_HEIGHT,
@@ -420,6 +448,7 @@ export function ReorderTracksModal({
           onDragMove={handleDragMove}
           onDragEnd={handleDragEnd}
           onPinToTop={handlePinToTop}
+          onPlayTrack={onPlayTrack ? handlePlayTrack : undefined}
         />
       );
     },
@@ -430,7 +459,9 @@ export function ReorderTracksModal({
       handleDragEnd,
       handleDragMove,
       handlePinToTop,
+      handlePlayTrack,
       handlePrepareGrab,
+      onPlayTrack,
     ],
   );
 
@@ -461,8 +492,8 @@ export function ReorderTracksModal({
             <Text allowFontScaling style={[styles.topSub, { color: colors.label2 }]}>
               {tracks.length} 首 ·{' '}
               {Platform.OS === 'web'
-                ? '按住三横杠拖动，点箭头置顶'
-                : '按住三横杠微停后拖动，点箭头置顶'}
+                ? '点歌名播放，按住三横杠拖动'
+                : '点歌名播放，按住三横杠微停后拖动'}
             </Text>
           </View>
           <View style={styles.topBarActions}>
@@ -614,12 +645,19 @@ const styles = StyleSheet.create({
     paddingBottom: spacing.xxxl,
   },
   row: {
+    position: 'relative',
     flexDirection: 'row',
     alignItems: 'center',
     height: ROW_HEIGHT,
     paddingLeft: spacing.md,
     paddingRight: spacing.xs,
     borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  mainPress: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    height: '100%',
   },
   floatingCard: {
     position: 'absolute',
