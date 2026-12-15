@@ -1,15 +1,18 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  FlatList,
   PanResponder,
   Platform,
   Pressable,
   StyleSheet,
   Text,
   View,
+  type ListRenderItemInfo,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
+import type { UnifiedTrack } from '../core/models';
 import { useTheme } from '../theme';
 import { DESKTOP_PLAYER_BAR_HEIGHT } from '../theme/useResponsive';
 import { radii, spacing, typeScale } from '../theme/tokens';
@@ -17,6 +20,7 @@ import { usePlayerStore } from '../store/playerStore';
 import { useLibraryStore } from '../store/libraryStore';
 import { useSyncStore } from '../store/syncStore';
 import {
+  getPlayerEngine,
   playNext,
   playPrevious,
   seekTo,
@@ -26,6 +30,218 @@ import {
 } from '../services/playbackService';
 import { formatDuration } from '../utils/format';
 import { CoverImage } from './CoverImage';
+
+const DRAWER_ROW_HEIGHT = 60;
+
+interface DesktopQueueRowProps {
+  item: UnifiedTrack;
+  index: number;
+  active: boolean;
+  accentColor: string;
+  labelColor: string;
+  label2Color: string;
+  separatorColor: string;
+  onSelect: (index: number) => void;
+  onRemove: (index: number) => void;
+}
+
+const DesktopQueueRow = React.memo(function DesktopQueueRow({
+  item,
+  index,
+  active,
+  accentColor,
+  labelColor,
+  label2Color,
+  separatorColor,
+  onSelect,
+  onRemove,
+}: DesktopQueueRowProps): React.ReactElement {
+  return (
+    <View style={[styles.queueRow, { borderBottomColor: separatorColor }]}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`播放 ${item.meta.title}`}
+        onPress={() => onSelect(index)}
+        style={[
+          styles.queueRowMain,
+          Platform.OS === 'web' ? ({ cursor: 'pointer' } as never) : null,
+        ]}
+      >
+        <Ionicons
+          name={active ? 'volume-high' : 'musical-note-outline'}
+          size={17}
+          color={active ? accentColor : label2Color}
+        />
+        <View style={styles.queueRowText}>
+          <Text
+            numberOfLines={1}
+            style={[
+              styles.queueRowTitle,
+              { color: active ? accentColor : labelColor },
+            ]}
+          >
+            {item.meta.title}
+          </Text>
+          <Text
+            numberOfLines={1}
+            style={[styles.queueRowMeta, { color: label2Color }]}
+          >
+            {item.meta.artists.join(' / ')}
+          </Text>
+        </View>
+      </Pressable>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="从队列移除"
+        onPress={() => onRemove(index)}
+        style={[
+          styles.queueRemoveBtn,
+          Platform.OS === 'web' ? ({ cursor: 'pointer' } as never) : null,
+        ]}
+      >
+        <Ionicons name="trash-outline" size={16} color={label2Color} />
+      </Pressable>
+    </View>
+  );
+});
+
+const DesktopQueueDrawer = React.memo(function DesktopQueueDrawer(): React.ReactElement | null {
+  const { colors, isDark } = useTheme();
+  const showQueue = usePlayerStore((s) => s.showQueue);
+  const setShowQueue = usePlayerStore((s) => s.setShowQueue);
+  const queue = usePlayerStore((s) => s.queue);
+  const currentIndex = usePlayerStore((s) => s.currentIndex);
+
+  const handleClose = useCallback(() => {
+    setShowQueue(false);
+  }, [setShowQueue]);
+
+  useEffect(() => {
+    if (!showQueue || Platform.OS !== 'web' || typeof window === 'undefined') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') handleClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleClose, showQueue]);
+
+  const handleSelect = useCallback((index: number) => {
+    void getPlayerEngine().playIndex(index);
+  }, []);
+
+  const handleRemove = useCallback((index: number) => {
+    getPlayerEngine().removeFromQueue(index);
+  }, []);
+
+  const renderItem = useCallback(
+    ({ item, index }: ListRenderItemInfo<UnifiedTrack>) => (
+      <DesktopQueueRow
+        item={item}
+        index={index}
+        active={index === currentIndex}
+        accentColor={colors.accentText}
+        labelColor={colors.label}
+        label2Color={colors.label2}
+        separatorColor={colors.separator}
+        onSelect={handleSelect}
+        onRemove={handleRemove}
+      />
+    ),
+    [
+      colors.accentText,
+      colors.label,
+      colors.label2,
+      colors.separator,
+      currentIndex,
+      handleRemove,
+      handleSelect,
+    ],
+  );
+
+  const keyExtractor = useCallback(
+    (item: UnifiedTrack, index: number) => `${item.canonicalKey}_${index}`,
+    [],
+  );
+
+  const getItemLayout = useCallback(
+    (_data: ArrayLike<UnifiedTrack> | null | undefined, index: number) => ({
+      length: DRAWER_ROW_HEIGHT,
+      offset: DRAWER_ROW_HEIGHT * index,
+      index,
+    }),
+    [],
+  );
+
+  if (!showQueue) return null;
+
+  const initialScrollIndex =
+    queue.length > 0 && currentIndex >= 0 && currentIndex < queue.length
+      ? Math.max(0, currentIndex - 2)
+      : undefined;
+
+  const panelBg = isDark ? 'rgba(28, 28, 30, 0.96)' : 'rgba(255, 255, 255, 0.97)';
+
+  return (
+    <View style={styles.drawerOverlay}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="关闭播放队列"
+        style={[styles.drawerBackdrop, { backgroundColor: colors.scrim }]}
+        onPress={handleClose}
+      />
+      <View
+        style={[
+          styles.drawerPanel,
+          {
+            backgroundColor: panelBg,
+            borderLeftColor: colors.separator,
+            shadowColor: colors.shadow,
+          },
+        ]}
+      >
+        <View style={[styles.drawerHeader, { borderBottomColor: colors.separator }]}>
+          <Text style={[styles.drawerTitle, { color: colors.label }]}>
+            播放队列 · {queue.length}
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="关闭播放队列"
+            hitSlop={10}
+            onPress={handleClose}
+            style={[
+              styles.drawerCloseBtn,
+              Platform.OS === 'web' ? ({ cursor: 'pointer' } as never) : null,
+            ]}
+          >
+            <Ionicons name="close" size={20} color={colors.label2} />
+          </Pressable>
+        </View>
+        {queue.length === 0 ? (
+          <View style={styles.drawerEmpty}>
+            <Ionicons name="musical-notes-outline" size={32} color={colors.label3} />
+            <Text style={[styles.drawerEmptyText, { color: colors.label2 }]}>
+              当前队列为空
+            </Text>
+          </View>
+        ) : (
+          <FlatList
+            data={queue}
+            renderItem={renderItem}
+            keyExtractor={keyExtractor}
+            getItemLayout={getItemLayout}
+            initialScrollIndex={initialScrollIndex}
+            initialNumToRender={18}
+            maxToRenderPerBatch={18}
+            windowSize={7}
+            style={styles.drawerList}
+            contentContainerStyle={styles.drawerListContent}
+            showsVerticalScrollIndicator
+          />
+        )}
+      </View>
+    </View>
+  );
+});
 
 /**
  * Full-width macOS / Apple Music style persistent bottom playback bar for
@@ -42,6 +258,7 @@ export function DesktopPlayerBar(): React.ReactElement {
   const durationMs = usePlayerStore((s) => s.durationMs);
   const repeatMode = usePlayerStore((s) => s.repeatMode);
   const shuffle = usePlayerStore((s) => s.shuffle);
+  const showQueue = usePlayerStore((s) => s.showQueue);
   const setShowQueue = usePlayerStore((s) => s.setShowQueue);
 
   const favorites = useLibraryStore((s) => s.favorites);
@@ -116,25 +333,26 @@ export function DesktopPlayerBar(): React.ReactElement {
     router.push('/player');
   };
 
-  const openQueue = () => {
+  const toggleQueueDrawer = () => {
     if (!track) return;
-    setShowQueue(true);
-    router.push('/player');
+    setShowQueue(!showQueue);
   };
 
   const barBg = isDark ? 'rgba(28, 28, 30, 0.96)' : 'rgba(255, 255, 255, 0.96)';
 
   return (
-    <View
-      style={[
-        styles.bar,
-        {
-          height: DESKTOP_PLAYER_BAR_HEIGHT,
-          backgroundColor: barBg,
-          borderTopColor: colors.separator,
-        },
-      ]}
-    >
+    <>
+      <DesktopQueueDrawer />
+      <View
+        style={[
+          styles.bar,
+          {
+            height: DESKTOP_PLAYER_BAR_HEIGHT,
+            backgroundColor: barBg,
+            borderTopColor: colors.separator,
+          },
+        ]}
+      >
       {/* Left: Track Info */}
       <View style={styles.leftZone}>
         {track ? (
@@ -361,15 +579,20 @@ export function DesktopPlayerBar(): React.ReactElement {
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="播放队列"
-          onPress={openQueue}
+          onPress={toggleQueueDrawer}
           disabled={!track}
           style={[
             styles.iconBtn,
+            showQueue && { backgroundColor: colors.fillSecondary },
             !track && styles.disabledBtn,
             Platform.OS === 'web' ? ({ cursor: track ? 'pointer' : 'default' } as never) : null,
           ]}
         >
-          <Ionicons name="list-outline" size={21} color={colors.label} />
+          <Ionicons
+            name="list-outline"
+            size={21}
+            color={showQueue ? colors.accentText : colors.label}
+          />
         </Pressable>
         <Pressable
           accessibilityRole="button"
@@ -386,6 +609,7 @@ export function DesktopPlayerBar(): React.ReactElement {
         </Pressable>
       </View>
     </View>
+    </>
   );
 }
 
@@ -526,5 +750,95 @@ const styles = StyleSheet.create({
   rightPillText: {
     fontSize: 12,
     fontWeight: '600',
+  },
+  drawerOverlay: {
+    position: 'fixed' as never,
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: DESKTOP_PLAYER_BAR_HEIGHT,
+    zIndex: 90,
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+  },
+  drawerBackdrop: {
+    ...StyleSheet.absoluteFillObject,
+  },
+  drawerPanel: {
+    width: 380,
+    maxWidth: '92%',
+    height: '100%',
+    borderLeftWidth: StyleSheet.hairlineWidth,
+    shadowOpacity: 0.22,
+    shadowRadius: 24,
+    shadowOffset: { width: -6, height: 0 },
+    elevation: 16,
+  },
+  drawerHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: spacing.lg,
+    height: 56,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  drawerTitle: {
+    ...typeScale.headline,
+  },
+  drawerCloseBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  drawerEmpty: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: spacing.sm,
+  },
+  drawerEmptyText: {
+    ...typeScale.subhead,
+  },
+  drawerList: {
+    flex: 1,
+  },
+  drawerListContent: {
+    paddingHorizontal: spacing.lg,
+    paddingBottom: spacing.lg,
+  },
+  queueRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    height: DRAWER_ROW_HEIGHT,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  queueRowMain: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    height: '100%',
+    minWidth: 0,
+  },
+  queueRowText: {
+    flex: 1,
+    gap: 2,
+    minWidth: 0,
+  },
+  queueRowTitle: {
+    ...typeScale.subhead,
+    fontWeight: '600',
+  },
+  queueRowMeta: {
+    ...typeScale.caption1,
+  },
+  queueRemoveBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
 });
