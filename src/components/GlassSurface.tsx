@@ -31,21 +31,20 @@ export function GlassSurface({
   const resolvedTint = tint ?? (isDark ? 'dark' : 'light');
   const isIOS = Platform.OS === 'ios';
   const isAndroid = Platform.OS === 'android';
-  const useAndroidBlur = isAndroid && blurOnAndroid;
   const resolvedBg = isIOS
     ? isDark
       ? 'rgba(28, 28, 30, 0.28)'
       : 'rgba(255, 255, 255, 0.30)'
-    : useAndroidBlur
-      ? isDark
-        ? 'rgba(28, 28, 30, 0.42)'
-        : 'rgba(255, 255, 255, 0.45)'
-      : isAndroid
+    : isAndroid
+      ? blurOnAndroid
         ? isDark
-          ? 'rgba(28, 28, 30, 0.88)'
-          : 'rgba(255, 255, 255, 0.88)'
-        : colors.glassTint;
-  const resolvedIntensity = isIOS ? Math.min(intensity, 42) : useAndroidBlur ? 26 : intensity;
+          ? 'rgba(28, 28, 30, 0.80)'
+          : 'rgba(255, 255, 255, 0.80)'
+        : isDark
+          ? 'rgba(28, 28, 30, 0.90)'
+          : 'rgba(255, 255, 255, 0.90)'
+      : colors.glassTint;
+  const resolvedIntensity = isIOS ? Math.min(intensity, 42) : intensity;
   return (
     <View
       style={[
@@ -58,11 +57,10 @@ export function GlassSurface({
         style,
       ]}
     >
-      {!isAndroid || useAndroidBlur ? (
+      {!isAndroid ? (
         <BlurView
           intensity={resolvedIntensity}
           tint={resolvedTint}
-          experimentalBlurMethod={useAndroidBlur ? 'dimezisBlurView' : undefined}
           style={StyleSheet.absoluteFill}
           pointerEvents="none"
         />
