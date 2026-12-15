@@ -364,8 +364,12 @@ export class DownloadManager {
               error: undefined,
             });
 
-            // Persist optional LRC and cover assets (non-fatal).
-            await this.saveSidecars(key, track, source, baseName, controller.signal);
+            // Persist optional LRC and cover assets in parallel with a short timeout
+            // so slow lyric/cover hosts never hold up the download queue slot.
+            await Promise.race([
+              this.saveSidecars(key, track, source, baseName, controller.signal),
+              new Promise<void>((resolve) => setTimeout(resolve, 4000)),
+            ]);
 
             return updated ? this.snapshot(updated) : this.snapshot(this.records.get(key)!);
           } catch (err) {
@@ -400,30 +404,41 @@ export class DownloadManager {
     baseName: string,
     signal: AbortSignal,
   ): Promise<void> {
-    try {
-      let lrcText = source.lrcText ?? null;
-      if (!lrcText && this.lrcLoader) {
-        lrcText = await this.lrcLoader(track);
+    const saveLrc = async (): Promise<void> => {
+      try {
+        let lrcText = source.lrcText ?? null;
+        if (!lrcText && this.lrcLoader) {
+          lrcText = await this.lrcLoader(track);
+        }
+        if (lrcText) {
+          const lrcDir = `${this.rootDir}/lyrics`;
+          await this.fileStore.ensureDir(lrcDir);
+          const lrcPath = `${lrcDir}/${baseName}.lrc`;
+          await this.fileStore.writeText(lrcPath, lrcText);
+          this.updateRecord(key, { lrcUri: lrcPath });
+        }
+      } catch {
+        // Non-fatal.
       }
-      if (lrcText) {
-        const lrcDir = `${this.rootDir}/lyrics`;
-        await this.fileStore.ensureDir(lrcDir);
-        const lrcPath = `${lrcDir}/${baseName}.lrc`;
-        await this.fileStore.writeText(lrcPath, lrcText);
-        this.updateRecord(key, { lrcUri: lrcPath });
+    };
+
+    const saveCover = async (): Promise<void> => {
+      try {
+        const coverUrl = source.coverUrl ?? track.meta.coverUrl;
+        if (coverUrl) {
+          this.updateRecord(key, { coverUrl });
+          const coverDir = `${this.rootDir}/covers`;
+          await this.fileStore.ensureDir(coverDir);
+          const coverPath = `${coverDir}/${baseName}.jpg`;
+          await this.fileStore.download(coverUrl, coverPath, { signal });
+          this.updateRecord(key, { coverUri: coverPath });
+        }
+      } catch {
+        // Non-fatal.
       }
-      const coverUrl = source.coverUrl ?? track.meta.coverUrl;
-      if (coverUrl) {
-        this.updateRecord(key, { coverUrl });
-        const coverDir = `${this.rootDir}/covers`;
-        await this.fileStore.ensureDir(coverDir);
-        const coverPath = `${coverDir}/${baseName}.jpg`;
-        await this.fileStore.download(coverUrl, coverPath, { signal });
-        this.updateRecord(key, { coverUri: coverPath });
-      }
-    } catch {
-      // Sidecar failures never invalidate a completed audio download.
-    }
+    };
+
+    await Promise.allSettled([saveLrc(), saveCover()]);
   }
 
   async getPlayableLocalUri(canonicalKey: string): Promise<string | null> {
