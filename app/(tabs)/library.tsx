@@ -37,7 +37,11 @@ import { useSyncStore } from '../../src/store/syncStore';
 import { getDownloadManager } from '../../src/services/downloadService';
 import { playTrack } from '../../src/services/playbackService';
 import { importAndSavePlaylist } from '../../src/services/playlistImportService';
-import { enrichMissingTrackCovers } from '../../src/services/coverEnrichService';
+import {
+  enrichMissingTrackCovers,
+  needsCoverEnrichment,
+} from '../../src/services/coverEnrichService';
+import { isUnreliableCoverUrl } from '../../src/utils/coverUrl';
 import { resolveWebDownloadUri } from '../../src/platform/webDownloadStore';
 
 const IMPORT_PLATFORMS: Array<{ key: PlaylistPlatformInput; label: string }> = [
@@ -168,7 +172,7 @@ export default function LibraryScreen(): React.ReactElement {
       ...recentTracks,
     ]) {
       const url = track.meta.coverUrl?.trim();
-      if (url && !map.has(track.canonicalKey)) {
+      if (url && !isUnreliableCoverUrl(url) && !map.has(track.canonicalKey)) {
         map.set(track.canonicalKey, url);
       }
     }
@@ -193,35 +197,61 @@ export default function LibraryScreen(): React.ReactElement {
     return out;
   };
 
-  useEffect(() => {
-    if (recentTracks.some((t) => !t.meta.coverUrl)) {
-      void enrichMissingTrackCovers(recentTracks);
-    }
-  }, [recentTracks]);
+  const favVisibleLimit = visibleLimits['favorites'] ?? 30;
+  const expandedPlVisibleLimit = expandedPlaylistId
+    ? visibleLimits[`pl:${expandedPlaylistId}`] ?? 30
+    : 30;
+  const recentVisibleLimit = visibleLimits['recent'] ?? 30;
 
   useEffect(() => {
-    const missingFavs = favorites.filter((t) => !t.meta.coverUrl);
-    if (missingFavs.length > 0) {
-      void enrichMissingTrackCovers(missingFavs, 20);
+    const slice = recentExpanded ? recentTracks.slice(0, recentVisibleLimit) : recentTracks.slice(0, 12);
+    const needEnrich = slice.filter(needsCoverEnrichment);
+    if (needEnrich.length > 0) {
+      void enrichMissingTrackCovers(needEnrich, Math.max(needEnrich.length, 50));
     }
-  }, [favorites]);
+  }, [recentTracks, recentExpanded, recentVisibleLimit]);
 
   useEffect(() => {
-    if (!expandedPlaylistId) return;
-    const pl = playlists.find((p) => p.id === expandedPlaylistId);
-    if (!pl) return;
-    const missing = pl.tracks.filter((t) => !t.meta.coverUrl);
-    if (missing.length > 0) {
-      void enrichMissingTrackCovers(missing, 20);
+    // When expanded (or after "加载更多"), enrich ALL visible tracks in favorites;
+    // when collapsed, still warm the first 30 so card covers & initial view are crisp.
+    const scope = favoritesExpanded ? favorites.slice(0, favVisibleLimit) : favorites.slice(0, 30);
+    const needEnrich = scope.filter(needsCoverEnrichment);
+    if (needEnrich.length > 0) {
+      void enrichMissingTrackCovers(needEnrich, Math.max(needEnrich.length, 200));
     }
-  }, [expandedPlaylistId, playlists]);
+  }, [favorites, favoritesExpanded, favVisibleLimit]);
+
+  useEffect(() => {
+    if (expandedPlaylistId) {
+      const pl = playlists.find((p) => p.id === expandedPlaylistId);
+      if (pl) {
+        const visibleSlice = pl.tracks.slice(0, expandedPlVisibleLimit);
+        const needEnrich = visibleSlice.filter(needsCoverEnrichment);
+        if (needEnrich.length > 0) {
+          void enrichMissingTrackCovers(needEnrich, Math.max(needEnrich.length, 200));
+        }
+      }
+    }
+    // Warm up cover thumbnails for collapsed playlist cards that currently lack reliable artwork.
+    const cardSeeds: UnifiedTrack[] = [];
+    for (const pl of playlists) {
+      if (pl.coverUrl && !isUnreliableCoverUrl(pl.coverUrl)) continue;
+      if (pl.tracks.some((t) => !needsCoverEnrichment(t))) continue;
+      for (const t of pl.tracks.slice(0, 3)) {
+        if (needsCoverEnrichment(t)) cardSeeds.push(t);
+      }
+    }
+    if (cardSeeds.length > 0) {
+      void enrichMissingTrackCovers(cardSeeds, Math.min(cardSeeds.length, 40));
+    }
+  }, [expandedPlaylistId, expandedPlVisibleLimit, playlists]);
 
   useEffect(() => {
     const missing = downloadRecords
-      .filter((r) => !r.coverUrl && !libraryCoverMap.has(r.canonicalKey))
+      .filter((r) => isUnreliableCoverUrl(r.coverUrl) && !libraryCoverMap.has(r.canonicalKey))
       .map((r) => trackFromDownloadRecord(r));
     if (missing.length > 0) {
-      void enrichMissingTrackCovers(missing);
+      void enrichMissingTrackCovers(missing, Math.max(missing.length, 50));
     }
   }, [downloadRecords, libraryCoverMap]);
 
@@ -509,14 +539,21 @@ export default function LibraryScreen(): React.ReactElement {
     visibleRecent.length > 0;
 
   const collectTrackCovers = (tracks: UnifiedTrack[], limit = 8): string[] => {
-    const out: string[] = [];
+    const reliable: string[] = [];
+    const fallback: string[] = [];
     for (const track of tracks) {
       const url = track.meta.coverUrl?.trim();
-      if (!url || out.includes(url)) continue;
-      out.push(url);
-      if (out.length >= limit) break;
+      if (!url) continue;
+      if (!isUnreliableCoverUrl(url)) {
+        if (!reliable.includes(url)) {
+          reliable.push(url);
+          if (reliable.length >= limit) return reliable;
+        }
+      } else if (!fallback.includes(url) && fallback.length < limit) {
+        fallback.push(url);
+      }
     }
-    return out;
+    return [...reliable, ...fallback].slice(0, limit);
   };
 
   const favoritesCoverCandidates = useMemo(
@@ -524,17 +561,25 @@ export default function LibraryScreen(): React.ReactElement {
     [favorites],
   );
   const playlistsCoverCandidates = useMemo(() => {
-    const out: string[] = [];
+    const reliable: string[] = [];
+    const fallback: string[] = [];
+    const pushUrl = (raw?: string) => {
+      const url = raw?.trim();
+      if (!url) return;
+      if (!isUnreliableCoverUrl(url)) {
+        if (!reliable.includes(url)) reliable.push(url);
+      } else if (!fallback.includes(url) && fallback.length < 8) {
+        fallback.push(url);
+      }
+    };
     for (const playlist of playlists) {
-      const cover = playlist.coverUrl?.trim();
-      if (cover && !out.includes(cover)) out.push(cover);
+      pushUrl(playlist.coverUrl);
       for (const track of playlist.tracks) {
-        const url = track.meta.coverUrl?.trim();
-        if (url && !out.includes(url)) out.push(url);
-        if (out.length >= 8) return out;
+        pushUrl(track.meta.coverUrl);
+        if (reliable.length >= 8) return reliable;
       }
     }
-    return out;
+    return [...reliable, ...fallback].slice(0, 8);
   }, [playlists]);
   const recentCoverCandidates = useMemo(
     () => collectTrackCovers(recentTracks),

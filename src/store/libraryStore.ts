@@ -12,6 +12,7 @@ import {
   toSyncPlaylistRecord,
   toSyncTrackRecord,
 } from '../core/sync/LibraryMerger';
+import { isUnreliableCoverUrl } from '../utils/coverUrlCheck';
 
 export interface Playlist {
   id: string;
@@ -53,7 +54,15 @@ export interface LibraryState {
   removeTrackFromPlaylist: (playlistId: string, canonicalKey: string) => void;
   reorderPlaylistTrack: (playlistId: string, fromIndex: number, toIndex: number) => void;
   updateTrackBindings: (track: UnifiedTrack) => void;
-  setTrackCover: (canonicalKey: string, coverUrl: string) => void;
+  setTrackCover: (
+    canonicalKey: string,
+    coverUrl: string,
+    options?: { force?: boolean },
+  ) => void;
+  setTrackCovers: (
+    updates: Record<string, string>,
+    options?: { force?: boolean },
+  ) => void;
   markSynced: (keys?: string[]) => void;
   exportSyncDocument: (deviceId: string, now?: number) => SyncLibraryDocument;
   applySyncDocument: (doc: SyncLibraryDocument) => void;
@@ -114,6 +123,12 @@ function rehydrateTrack(record: SyncTrackRecord, existing?: UnifiedTrack): Unifi
     };
     if (!bindings.some((b) => sameSource(b, binding))) bindings.push(binding);
   }
+  const preferredCover =
+    record.coverUrl && !isUnreliableCoverUrl(record.coverUrl)
+      ? record.coverUrl
+      : existing?.meta.coverUrl && !isUnreliableCoverUrl(existing.meta.coverUrl)
+        ? existing.meta.coverUrl
+        : record.coverUrl ?? existing?.meta.coverUrl;
   return {
     canonicalKey: record.canonicalKey,
     meta: {
@@ -121,7 +136,7 @@ function rehydrateTrack(record: SyncTrackRecord, existing?: UnifiedTrack): Unifi
       artists: [...record.artists],
       album: record.album ?? existing?.meta.album,
       durationMs: record.durationMs || existing?.meta.durationMs || 0,
-      coverUrl: record.coverUrl ?? existing?.meta.coverUrl,
+      coverUrl: preferredCover,
       lrcUrl: existing?.meta.lrcUrl,
     },
     primaryBinding,
@@ -547,29 +562,68 @@ export const useLibraryStore = create<LibraryState>()(
       };
     }),
 
-  setTrackCover: (canonicalKey, coverUrl) =>
+  setTrackCover: (canonicalKey, coverUrl, options) => {
+    const cleaned = coverUrl.trim();
+    if (!cleaned) return;
+    get().setTrackCovers({ [canonicalKey]: cleaned }, options);
+  },
+
+  setTrackCovers: (updates, options) =>
     set((state) => {
-      const cleaned = coverUrl.trim();
-      if (!cleaned) return state;
-      const patch = (t: UnifiedTrack): UnifiedTrack =>
-        t.canonicalKey === canonicalKey && !t.meta.coverUrl
-          ? { ...t, meta: { ...t.meta, coverUrl: cleaned } }
-          : t;
-      const hasMissing =
-        state.recentTracks.some((t) => t.canonicalKey === canonicalKey && !t.meta.coverUrl) ||
-        state.favorites.some((t) => t.canonicalKey === canonicalKey && !t.meta.coverUrl) ||
-        state.playlists.some((p) =>
-          p.tracks.some((t) => t.canonicalKey === canonicalKey && !t.meta.coverUrl),
-        );
-      if (!hasMissing) return state;
+      const cleanedMap = new Map<string, string>();
+      for (const [key, rawUrl] of Object.entries(updates)) {
+        const cleaned = rawUrl?.trim();
+        if (cleaned) cleanedMap.set(key, cleaned);
+      }
+      if (cleanedMap.size === 0) return state;
+
+      const force = Boolean(options?.force);
+      const shouldReplace = (t: UnifiedTrack): string | null => {
+        const next = cleanedMap.get(t.canonicalKey);
+        if (!next || t.meta.coverUrl === next) return null;
+        if (force || isUnreliableCoverUrl(t.meta.coverUrl)) return next;
+        return null;
+      };
+      const patch = (t: UnifiedTrack): UnifiedTrack => {
+        const next = shouldReplace(t);
+        return next ? { ...t, meta: { ...t.meta, coverUrl: next } } : t;
+      };
+
+      const recentChanged = state.recentTracks.some((t) => shouldReplace(t) !== null);
+      const favoritesChanged = state.favorites.some((t) => shouldReplace(t) !== null);
+      const playlistsChanged = state.playlists.some(
+        (p) =>
+          p.tracks.some((t) => shouldReplace(t) !== null) ||
+          (Boolean(p.coverUrl) && isUnreliableCoverUrl(p.coverUrl)),
+      );
+      const favCoverBroken =
+        Boolean(state.favoritesCoverUrl) && isUnreliableCoverUrl(state.favoritesCoverUrl);
+
+      if (!recentChanged && !favoritesChanged && !playlistsChanged && !favCoverBroken) {
+        return state;
+      }
+
+      const nextFavorites = favoritesChanged ? state.favorites.map(patch) : state.favorites;
+      const nextPlaylists = playlistsChanged
+        ? state.playlists.map((playlist) => {
+            const tracksChanged = playlist.tracks.some((t) => shouldReplace(t) !== null);
+            const coverBroken =
+              Boolean(playlist.coverUrl) && isUnreliableCoverUrl(playlist.coverUrl);
+            if (!tracksChanged && !coverBroken) return playlist;
+            const nextTracks = tracksChanged ? playlist.tracks.map(patch) : playlist.tracks;
+            return {
+              ...playlist,
+              tracks: nextTracks,
+              coverUrl: coverBroken ? undefined : playlist.coverUrl,
+            };
+          })
+        : state.playlists;
+
       return {
-        recentTracks: state.recentTracks.map(patch),
-        favorites: state.favorites.map(patch),
-        playlists: state.playlists.map((playlist) =>
-          playlist.tracks.some((t) => t.canonicalKey === canonicalKey && !t.meta.coverUrl)
-            ? { ...playlist, tracks: playlist.tracks.map(patch) }
-            : playlist,
-        ),
+        recentTracks: recentChanged ? state.recentTracks.map(patch) : state.recentTracks,
+        favorites: nextFavorites,
+        favoritesCoverUrl: favCoverBroken ? undefined : state.favoritesCoverUrl,
+        playlists: nextPlaylists,
       };
     }),
 

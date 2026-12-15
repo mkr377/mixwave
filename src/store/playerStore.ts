@@ -6,6 +6,7 @@ import type {
 } from '../core/models';
 import type { PlaybackOrigin } from '../core/fallback/FallbackResolver';
 import type { PlayerEngineState } from '../core/player/AudioPlayerEngine';
+import { isUnreliableCoverUrl } from '../utils/coverUrlCheck';
 
 export interface PlayerState {
   queue: UnifiedTrack[];
@@ -34,7 +35,15 @@ export interface PlayerState {
   setSourceNotice: (notice: PlaybackSourceNotice | undefined) => void;
   setShowQueue: (show: boolean) => void;
   updateTrack: (track: UnifiedTrack) => void;
-  setTrackCover: (canonicalKey: string, coverUrl: string) => void;
+  setTrackCover: (
+    canonicalKey: string,
+    coverUrl: string,
+    options?: { force?: boolean },
+  ) => void;
+  setTrackCovers: (
+    updates: Record<string, string>,
+    options?: { force?: boolean },
+  ) => void;
   reset: () => void;
 }
 
@@ -106,15 +115,38 @@ export const usePlayerStore = create<PlayerState>()((set) => ({
           ? track
           : state.currentTrack,
     })),
-  setTrackCover: (canonicalKey, coverUrl) =>
+  setTrackCover: (canonicalKey, coverUrl, options) => {
+    const cleaned = coverUrl.trim();
+    if (!cleaned) return;
     set((state) => {
-      if (!coverUrl) return state;
+      const force = Boolean(options?.force);
       const patch = (t: UnifiedTrack): UnifiedTrack =>
-        t.canonicalKey === canonicalKey && !t.meta.coverUrl
-          ? { ...t, meta: { ...t.meta, coverUrl } }
+        t.canonicalKey === canonicalKey &&
+        t.meta.coverUrl !== cleaned &&
+        (force || isUnreliableCoverUrl(t.meta.coverUrl))
+          ? { ...t, meta: { ...t.meta, coverUrl: cleaned } }
           : t;
       return {
         queue: state.queue.map(patch),
+        currentTrack: state.currentTrack ? patch(state.currentTrack) : null,
+      };
+    });
+  },
+  setTrackCovers: (updates, options) =>
+    set((state) => {
+      const force = Boolean(options?.force);
+      const patch = (t: UnifiedTrack): UnifiedTrack => {
+        const next = updates[t.canonicalKey]?.trim();
+        if (!next || t.meta.coverUrl === next) return t;
+        if (!force && !isUnreliableCoverUrl(t.meta.coverUrl)) return t;
+        return { ...t, meta: { ...t.meta, coverUrl: next } };
+      };
+      const queueChanged = state.queue.some((t) => patch(t) !== t);
+      const currentChanged =
+        state.currentTrack !== null && patch(state.currentTrack) !== state.currentTrack;
+      if (!queueChanged && !currentChanged) return state;
+      return {
+        queue: queueChanged ? state.queue.map(patch) : state.queue,
         currentTrack: state.currentTrack ? patch(state.currentTrack) : null,
       };
     }),

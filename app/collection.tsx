@@ -34,6 +34,13 @@ import { usePlayerStore } from '../src/store/playerStore';
 import { useSyncStore } from '../src/store/syncStore';
 import { playTrack } from '../src/services/playbackService';
 import { getDownloadManager } from '../src/services/downloadService';
+import {
+  enrichMissingTrackCovers,
+  needsCoverEnrichment,
+  repairBrokenTrackCover,
+  resolveTrackCoversBatch,
+} from '../src/services/coverEnrichService';
+import { isUnreliableCoverUrl } from '../src/utils/coverUrl';
 
 export default function CollectionScreen(): React.ReactElement {
   const router = useRouter();
@@ -75,6 +82,9 @@ export default function CollectionScreen(): React.ReactElement {
   const [visibleCount, setVisibleCount] = useState(30);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const enrichedKeysRef = useRef<Set<string>>(new Set());
+  const tracksRef = useRef<UnifiedTrack[]>([]);
+  tracksRef.current = tracks;
 
   const favoriteKeySet = React.useMemo(
     () => new Set(favorites.map((t) => t.canonicalKey)),
@@ -96,6 +106,7 @@ export default function CollectionScreen(): React.ReactElement {
       setError(null);
       try {
         const detail = await fetchDiscoverCollectionDetail(initialCollection, { forceRefresh });
+        enrichedKeysRef.current = new Set();
         setCollection(detail.collection);
         setTracks(detail.tracks);
         setVisibleCount(30);
@@ -113,6 +124,62 @@ export default function CollectionScreen(): React.ReactElement {
     void load(false);
   }, [load]);
 
+  // Automatically enrich ALL visible tracks whenever the list loads or expands
+  // (via "加载更多" or "定位当前播放"), covering Kuwo, Netease, QQ, and fallback sources.
+  useEffect(() => {
+    if (tracksRef.current.length === 0) return;
+    const pending = tracksRef.current
+      .slice(0, visibleCount)
+      .filter(
+        (t) =>
+          needsCoverEnrichment(t) &&
+          !enrichedKeysRef.current.has(t.canonicalKey),
+      );
+    if (pending.length === 0) return;
+
+    for (const t of pending) enrichedKeysRef.current.add(t.canonicalKey);
+    const controller = new AbortController();
+
+    void resolveTrackCoversBatch(pending, {
+      signal: controller.signal,
+      allowSearchFallback: true,
+      maxSearchFallback: 20,
+      onBatchResolved: (batch) => {
+        if (controller.signal.aborted) return;
+        setTracks((prev) => {
+          let changed = false;
+          const next = prev.map((item) => {
+            const found = batch[item.canonicalKey];
+            if (!found || (!needsCoverEnrichment(item) && item.meta.coverUrl === found)) {
+              return item;
+            }
+            if (!needsCoverEnrichment(item)) return item;
+            changed = true;
+            return { ...item, meta: { ...item.meta, coverUrl: found } };
+          });
+          return changed ? next : prev;
+        });
+      },
+    });
+
+    return () => {
+      controller.abort();
+    };
+  }, [tracks.length, visibleCount, source, sourceId]);
+
+  const handleTrackCoverFailed = useCallback((failedTrack: UnifiedTrack) => {
+    void repairBrokenTrackCover(failedTrack).then((nextCover) => {
+      if (!nextCover) return;
+      setTracks((prev) =>
+        prev.map((item) =>
+          item.canonicalKey === failedTrack.canonicalKey
+            ? { ...item, meta: { ...item.meta, coverUrl: nextCover } }
+            : item,
+        ),
+      );
+    });
+  }, []);
+
   const handlePlayAll = () => {
     if (tracks.length === 0) return;
     playTrack(tracks[0], tracks);
@@ -123,6 +190,7 @@ export default function CollectionScreen(): React.ReactElement {
     const added = addFavorites(tracks);
     if (added > 0) {
       useSyncStore.getState().markDirty(`favorites:${Date.now()}`);
+      void enrichMissingTrackCovers(tracks, tracks.length);
       Alert.alert('已全部喜欢', `已将 ${added} 首新歌曲加入「我喜欢的音乐」`);
     } else {
       Alert.alert('已全部喜欢', '当前合集里的歌曲都已经在「我喜欢的音乐」中了');
@@ -133,10 +201,18 @@ export default function CollectionScreen(): React.ReactElement {
     if (tracks.length === 0) return;
     const saved = importPlaylist(collection.title, tracks);
     useSyncStore.getState().markDirty(`playlist:${saved.id}`);
+    void enrichMissingTrackCovers(tracks, tracks.length);
     Alert.alert('已收藏歌单', `已保存「${saved.name}」（共 ${saved.tracks.length} 首）到音乐库`);
   };
 
-  const coverUri = collection.coverUrl ?? tracks.find((t) => Boolean(t.meta.coverUrl))?.meta.coverUrl;
+  const coverUri =
+    (collection.coverUrl && !isUnreliableCoverUrl(collection.coverUrl)
+      ? collection.coverUrl
+      : undefined) ??
+    tracks.find((t) => Boolean(t.meta.coverUrl) && !isUnreliableCoverUrl(t.meta.coverUrl))?.meta
+      .coverUrl ??
+    collection.coverUrl ??
+    tracks.find((t) => Boolean(t.meta.coverUrl))?.meta.coverUrl;
   const currentTrackIndex = React.useMemo(
     () =>
       currentTrack
@@ -355,6 +431,7 @@ export default function CollectionScreen(): React.ReactElement {
                   onDownload={() => {
                     getDownloadManager().enqueue(track);
                   }}
+                  onCoverFailed={handleTrackCoverFailed}
                 />
               ))}
             </View>
@@ -363,46 +440,7 @@ export default function CollectionScreen(): React.ReactElement {
                 accessibilityRole="button"
                 accessibilityLabel="加载更多歌曲"
                 onPress={() => {
-                  const nextLimit = visibleCount + 200;
-                  setVisibleCount(nextLimit);
-                  // Lazily enrich Kuwo covers for newly revealed tracks.
-                  const toEnrich = tracks
-                    .slice(visibleCount, nextLimit)
-                    .filter((t) => t.primaryBinding.providerId === 'kuwo' && !t.meta.coverUrl);
-                  if (toEnrich.length > 0) {
-                    void Promise.allSettled(
-                      toEnrich.slice(0, 24).map(async (t) => {
-                        const rid = t.primaryBinding.sourceTrackId;
-                        const res = await fetch(
-                          `https://artistpicserver.kuwo.cn/pic.web?corp=kuwo&type=rid_pic&pictype=500&size=500&rid=${encodeURIComponent(rid)}`,
-                        );
-                        if (!res.ok) return null;
-                        const raw = (await res.text()).trim();
-                        if (!/^https?:\/\//i.test(raw) || /no_pic/i.test(raw)) return null;
-                        const cover = /kwcdn\.kuwo\.cn/i.test(raw)
-                          ? raw.replace(/^https:\/\//i, 'http://')
-                          : raw.replace(/^http:\/\//i, 'https://');
-                        return { key: t.primaryBinding.sourceTrackId, cover };
-                      }),
-                    ).then((results) => {
-                      const map = new Map<string, string>();
-                      for (const r of results) {
-                        if (r.status === 'fulfilled' && r.value) {
-                          map.set(r.value.key, r.value.cover);
-                        }
-                      }
-                      if (map.size > 0) {
-                        setTracks((prev) =>
-                          prev.map((item) => {
-                            const found = map.get(item.primaryBinding.sourceTrackId);
-                            return found && !item.meta.coverUrl
-                              ? { ...item, meta: { ...item.meta, coverUrl: found } }
-                              : item;
-                          }),
-                        );
-                      }
-                    });
-                  }
+                  setVisibleCount((prev) => prev + 200);
                 }}
                 style={[styles.loadMoreButton, { backgroundColor: colors.fillSecondary }]}
               >

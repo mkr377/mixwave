@@ -11,6 +11,7 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import type { DownloadStatus, UnifiedTrack } from '../core/models';
 import { usePlayerStore } from '../store/playerStore';
+import { repairBrokenTrackCover } from '../services/coverEnrichService';
 import { useTheme } from '../theme';
 import { radii, spacing, typeScale, touchTarget } from '../theme/tokens';
 import { CoverImage } from './CoverImage';
@@ -32,6 +33,7 @@ export interface TrackRowProps {
   subtitle?: string;
   trailing?: React.ReactNode;
   showSourceBadge?: boolean;
+  onCoverFailed?: (track: UnifiedTrack) => void;
   style?: StyleProp<ViewStyle>;
 }
 
@@ -61,9 +63,17 @@ export const TrackRow = React.memo(function TrackRow({
   subtitle,
   trailing,
   showSourceBadge = false,
+  onCoverFailed,
   style,
 }: TrackRowProps): React.ReactElement {
   const { colors } = useTheme();
+  const handleCoverAllFailed = React.useCallback(() => {
+    if (onCoverFailed) {
+      onCoverFailed(track);
+      return;
+    }
+    void repairBrokenTrackCover(track);
+  }, [onCoverFailed, track]);
   const isCurrent = usePlayerStore(
     (s) => s.currentTrack?.canonicalKey === track.canonicalKey,
   );
@@ -106,6 +116,7 @@ export const TrackRow = React.memo(function TrackRow({
             fallbackIcon="musical-note"
             fallbackIconSize={20}
             fallbackIconColor={colors.label2}
+            onAllFailed={handleCoverAllFailed}
           />
           {isCurrent ? (
             <PlayingSpectrum playing={isCurrentPlaying} borderRadius={radii.sm} />

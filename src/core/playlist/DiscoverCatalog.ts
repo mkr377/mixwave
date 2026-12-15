@@ -41,12 +41,17 @@ const DEFAULT_BROWSER_UA =
 function toHttps(url?: string): string | undefined {
   if (!url) return undefined;
   const trimmed = url.trim();
-  if (!/^https?:\/\//i.test(trimmed)) return undefined;
-  // *.kwcdn.kuwo.cn returns HTTP 200 but fails HTTPS TLS certificate check.
-  if (/kwcdn\.kuwo\.cn/i.test(trimmed)) {
-    return trimmed.replace(/^https:\/\//i, 'http://');
-  }
-  return trimmed.replace(/^http:\/\//i, 'https://');
+  if (!trimmed || /no_pic/i.test(trimmed)) return undefined;
+  const withScheme = trimmed.startsWith('//') ? `https:${trimmed}` : trimmed;
+  if (!/^https?:\/\//i.test(withScheme)) return undefined;
+  if (/\/$/.test(withScheme)) return undefined;
+  // *.kwcdn.kuwo.cn fails HTTPS TLS cert checks, while *.kuwo.cn serves the exact same
+  // artwork over valid HTTPS (essential for iOS ATS / LiveContainer).
+  const kwcdnMatch = /^https?:\/\/([^/]+)\.kwcdn\.kuwo\.cn(\/.*)$/i.exec(withScheme);
+  const httpsUrl = kwcdnMatch
+    ? `https://${kwcdnMatch[1]}.kuwo.cn${kwcdnMatch[2]}`
+    : withScheme.replace(/^http:\/\//i, 'https://');
+  return httpsUrl.replace(/\/star\/albumcover\/(?:120|240)\//i, '/star/albumcover/500/');
 }
 
 function isValidImageUrl(url?: string): url is string {
@@ -311,11 +316,18 @@ async function fetchKuwoChartDetail(
     seen.add(rid);
     const artists = splitArtists(stripHtml(str(rec.artist)));
     const album = stripHtml(str(rec.album)) || undefined;
-    const rawPic = str(rec.pic) || str(rec.web_albumpic_short);
+    const rawPic =
+      str(rec.albumpic) ||
+      str(rec.musicPic) ||
+      str(rec.pic) ||
+      str(rec.web_albumpic_short) ||
+      str(rec.artistPic);
     const coverUrl = rawPic
-      ? /^https?:\/\//i.test(rawPic)
+      ? /^https?:\/\//i.test(rawPic) || rawPic.startsWith('//')
         ? toHttps(rawPic)
-        : `https://img4.kuwo.cn/star/albumcover/${rawPic.replace(/^\/+/, '').replace(/^120\//, '500/')}`
+        : toHttps(
+            `https://img4.kuwo.cn/star/albumcover/${rawPic.replace(/^\/+/, '').replace(/^(?:120|240)\//, '500/')}`,
+          )
       : undefined;
     const meta: TrackMeta = {
       title,

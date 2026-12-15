@@ -41,12 +41,85 @@ const DEFAULT_BROWSER_UA =
 function normalizeImageUrl(url: string | undefined): string | undefined {
   if (!url) return undefined;
   const trimmed = url.trim();
-  if (!/^https?:\/\//i.test(trimmed)) return undefined;
-  const kuwoMatch = /^https?:\/\/([^/]+)\.kwcdn\.kuwo\.cn(\/.*)$/i.exec(trimmed);
-  if (kuwoMatch) {
-    return `https://${kuwoMatch[1]}.kuwo.cn${kuwoMatch[2]}`;
+  if (!trimmed || /no_pic/i.test(trimmed)) return undefined;
+  const withScheme = trimmed.startsWith('//') ? `https:${trimmed}` : trimmed;
+  if (!/^https?:\/\//i.test(withScheme)) return undefined;
+  if (/\/$/.test(withScheme)) return undefined;
+  const kuwoMatch = /^https?:\/\/([^/]+)\.kwcdn\.kuwo\.cn(\/.*)$/i.exec(withScheme);
+  const httpsUrl = kuwoMatch
+    ? `https://${kuwoMatch[1]}.kuwo.cn${kuwoMatch[2]}`
+    : withScheme.replace(/^http:\/\//i, 'https://');
+  return httpsUrl.replace(/\/star\/albumcover\/(?:120|240)\//i, '/star/albumcover/500/');
+}
+
+function isMetingProxyCover(url: string | undefined): boolean {
+  if (!url) return true;
+  return /^https?:\/\/(?:api\.injahow\.cn|api\.qijieya\.cn)\/meting\/\?/i.test(url.trim());
+}
+
+/**
+ * Batch-resolve official high-res Netease CDN album artwork (`p1.music.126.net`)
+ * using `/api/song/detail?ids=[...]` (50 tracks per request, ~110ms/batch).
+ */
+export async function fetchNeteaseSongDetailCovers(
+  songIds: string[],
+  options: {
+    fetchImpl?: typeof fetch;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    batchSize?: number;
+    maxBatches?: number;
+  } = {},
+): Promise<Map<string, string>> {
+  const uniqueIds = Array.from(
+    new Set(songIds.map((id) => id.trim()).filter((id) => /^\d+$/.test(id))),
+  );
+  const map = new Map<string, string>();
+  if (uniqueIds.length === 0) return map;
+
+  const fetchImpl = resolveFetch(options.fetchImpl);
+  const timeoutMs = Math.min(options.timeoutMs ?? 6000, 8000);
+  const batchSize = Math.max(1, Math.min(options.batchSize ?? 50, 100));
+  const maxBatches = options.maxBatches ?? 10;
+  const batches: string[][] = [];
+  for (let i = 0; i < uniqueIds.length && batches.length < maxBatches; i += batchSize) {
+    batches.push(uniqueIds.slice(i, i + batchSize));
   }
-  return trimmed.replace(/^http:\/\//i, 'https://');
+
+  const concurrency = 2;
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < batches.length) {
+      const batch = batches[cursor];
+      cursor += 1;
+      try {
+        const payload = await fetchJsonSafe(
+          fetchImpl,
+          `https://music.163.com/api/song/detail?ids=[${batch.join(',')}]`,
+          { Referer: 'https://music.163.com/' },
+          timeoutMs,
+          options.signal,
+        );
+        const songs = asArray(asRecord(payload).songs);
+        for (const item of songs) {
+          const rec = asRecord(item);
+          const id = str(rec.id).trim();
+          const album = asRecord(rec.album ?? rec.al);
+          const pic = normalizeImageUrl(str(album.picUrl) || str(album.blurPicUrl));
+          if (id && pic) {
+            map.set(id, pic);
+          }
+        }
+      } catch {
+        // Ignore single batch failure and continue remaining batches.
+      }
+    }
+  };
+
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, batches.length) }, () => worker()),
+  );
+  return map;
 }
 
 function toHttps(url: string | undefined): string | undefined {
@@ -387,11 +460,67 @@ async function fetchNeteasePlaylist(
         if (primaryResult && primaryResult.tracks.length >= tracks.length) {
           return primaryResult;
         }
+        // Preserve reliable direct CDN artwork/metadata already returned by Netease primary API.
+        if (primaryResult) {
+          const bySourceId = new Map<string, UnifiedTrack>();
+          const byCanonical = new Map<string, UnifiedTrack>();
+          for (const t of primaryResult.tracks) {
+            bySourceId.set(t.primaryBinding.sourceTrackId, t);
+            if (!byCanonical.has(t.canonicalKey)) byCanonical.set(t.canonicalKey, t);
+          }
+          for (const track of tracks) {
+            const matched =
+              bySourceId.get(track.primaryBinding.sourceTrackId) ??
+              byCanonical.get(track.canonicalKey);
+            if (!matched) continue;
+            if (matched.meta.coverUrl && !isMetingProxyCover(matched.meta.coverUrl)) {
+              track.meta.coverUrl = matched.meta.coverUrl;
+            }
+            if (!track.meta.album && matched.meta.album) {
+              track.meta.album = matched.meta.album;
+            }
+            if (track.meta.durationMs <= 0 && matched.meta.durationMs > 0) {
+              track.meta.durationMs = matched.meta.durationMs;
+            }
+          }
+        }
+        // Upgrade remaining fragile Meting `type=pic` or missing covers to direct Netease CDN URLs.
+        const idsToEnrich: string[] = [];
+        for (const track of tracks) {
+          if (!track.meta.coverUrl || isMetingProxyCover(track.meta.coverUrl)) {
+            const m = /^netease:(\d+)$/.exec(track.primaryBinding.sourceTrackId);
+            if (m) idsToEnrich.push(m[1]);
+          }
+        }
+        if (idsToEnrich.length > 0) {
+          const directCovers = await fetchNeteaseSongDetailCovers(idsToEnrich, {
+            fetchImpl,
+            timeoutMs,
+            signal,
+            batchSize: 50,
+            maxBatches: 6,
+          });
+          for (const track of tracks) {
+            const m = /^netease:(\d+)$/.exec(track.primaryBinding.sourceTrackId);
+            const direct = m ? directCovers.get(m[1]) : undefined;
+            if (direct) {
+              track.meta.coverUrl = direct;
+            }
+          }
+        }
+        const firstGoodCover = tracks.find(
+          (t) => t.meta.coverUrl && !isMetingProxyCover(t.meta.coverUrl),
+        )?.meta.coverUrl;
         return {
           platform: 'netease',
           playlistId,
           name: primaryResult?.name || hintName || `网易云歌单 ${playlistId}`,
-          coverUrl: primaryResult?.coverUrl ?? tracks[0]?.meta.coverUrl,
+          coverUrl:
+            (primaryResult?.coverUrl && !isMetingProxyCover(primaryResult.coverUrl)
+              ? primaryResult.coverUrl
+              : undefined) ??
+            firstGoodCover ??
+            tracks[0]?.meta.coverUrl,
           tracks,
         };
       }
@@ -530,11 +659,18 @@ async function fetchKuwoPlaylist(
     if (!rid || !title) continue;
     const artists = splitArtists(stripHtml(str(rec.artist) || str(rec.FARTIST)));
     const album = stripHtml(str(rec.album) || str(rec.FALBUM)) || undefined;
-    const rawPic = str(rec.pic) || str(rec.web_albumpic_short);
+    const rawPic =
+      str(rec.albumpic) ||
+      str(rec.musicPic) ||
+      str(rec.pic) ||
+      str(rec.web_albumpic_short) ||
+      str(rec.artistPic);
     const coverUrl = rawPic
-      ? /^https?:\/\//i.test(rawPic)
-        ? toHttps(rawPic)
-        : `https://img4.kuwo.cn/star/albumcover/${rawPic.replace(/^\/+/, '').replace(/^120\//, '500/')}`
+      ? /^https?:\/\//i.test(rawPic) || rawPic.startsWith('//')
+        ? normalizeImageUrl(rawPic)
+        : normalizeImageUrl(
+            `https://img4.kuwo.cn/star/albumcover/${rawPic.replace(/^\/+/, '').replace(/^(?:120|240)\//, '500/')}`,
+          )
       : undefined;
     tracks.push(
       buildImportedTrack(

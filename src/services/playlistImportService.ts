@@ -5,6 +5,7 @@ import {
 } from '../core/playlist/PlaylistImporter';
 import { useLibraryStore, type Playlist } from '../store/libraryStore';
 import { useSyncStore } from '../store/syncStore';
+import { enrichMissingTrackCovers, needsCoverEnrichment } from './coverEnrichService';
 
 export interface ImportAndSavePlaylistResult {
   playlist: Playlist;
@@ -24,5 +25,8 @@ export async function importAndSavePlaylist(
   const finalName = options.customName?.trim() || imported.name;
   const playlist = useLibraryStore.getState().importPlaylist(finalName, imported.tracks);
   useSyncStore.getState().markDirty(`playlist:${playlist.id}`);
+  if (playlist.tracks.some(needsCoverEnrichment)) {
+    void enrichMissingTrackCovers(playlist.tracks, playlist.tracks.length);
+  }
   return { playlist, imported };
 }

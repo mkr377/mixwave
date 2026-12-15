@@ -1,16 +1,20 @@
 import { Platform } from 'react-native';
+import {
+  isMetingPicUrl,
+  isUnreliableCoverUrl,
+  normalizeCoverUri,
+  normalizeKuwoCoverUrl,
+} from './coverUrlCheck';
+
+export {
+  isMetingPicUrl,
+  isUnreliableCoverUrl,
+  normalizeCoverUri,
+  normalizeKuwoCoverUrl,
+};
 
 const HOST_COOLDOWN_MS = 2 * 60 * 1000;
 const failedHosts = new Map<string, number>();
-
-export function normalizeCoverUri(raw?: string | null): string | undefined {
-  if (!raw) return undefined;
-  const trimmed = raw.trim();
-  if (!trimmed) return undefined;
-  if (trimmed.startsWith('//')) return `https:${trimmed}`;
-  if (/^(https?:|data:|file:|blob:)/i.test(trimmed)) return trimmed;
-  return undefined;
-}
 
 function extractTargetHost(uri: string): string | null {
   try {
@@ -119,13 +123,24 @@ export function buildCoverCandidates(
       }
     }
   }
+  // If direct CDN covers exist alongside fragile Meting proxy URLs, try direct CDN first.
+  const directRaw: string[] = [];
+  const fragileRaw: string[] = [];
+  for (const item of rawList) {
+    if (isMetingPicUrl(item)) {
+      fragileRaw.push(item);
+    } else {
+      directRaw.push(item);
+    }
+  }
+  const orderedRaw = [...directRaw, ...fragileRaw];
 
   const expanded: string[] = [];
   const pushUnique = (value?: string) => {
     if (value && !expanded.includes(value)) expanded.push(value);
   };
 
-  for (const item of rawList) {
+  for (const item of orderedRaw) {
     // Meting public pic endpoints may rate-limit or time out depending on time of day.
     // On desktop Web, route Meting through the local direct proxy first (bypasses slow VPN hops
     // and enforces fast timeout + image cache) and try every healthy mirror before repeating a host.

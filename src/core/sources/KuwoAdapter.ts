@@ -57,11 +57,13 @@ function parseKuwoPseudoJson(raw: string): Record<string, unknown> {
 
 function normalizeKuwoImageUrl(url: string): string {
   const trimmed = url.trim();
-  // *.kwcdn.kuwo.cn serves HTTP 200 but fails HTTPS TLS verification (ERR_TLS_CERT_ALTNAME_INVALID).
-  if (/kwcdn\.kuwo\.cn/i.test(trimmed)) {
-    return trimmed.replace(/^https:\/\//i, 'http://');
-  }
-  return trimmed.replace(/^http:\/\//i, 'https://');
+  // *.kwcdn.kuwo.cn fails HTTPS TLS verification, while *.kuwo.cn serves the exact same
+  // artwork over valid HTTPS across Android, iOS (ATS/LiveContainer), and Desktop.
+  const kwcdnMatch = /^https?:\/\/([^/]+)\.kwcdn\.kuwo\.cn(\/.*)$/i.exec(trimmed);
+  const httpsUrl = kwcdnMatch
+    ? `https://${kwcdnMatch[1]}.kuwo.cn${kwcdnMatch[2]}`
+    : trimmed.replace(/^http:\/\//i, 'https://');
+  return httpsUrl.replace(/\/star\/albumcover\/(?:120|240)\//i, '/star/albumcover/500/');
 }
 
 function buildKuwoCoverFromShort(shortPath: string): string | undefined {

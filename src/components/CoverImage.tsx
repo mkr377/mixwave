@@ -29,6 +29,7 @@ export interface CoverImageProps {
   fallbackIconSize?: number;
   fallbackIconColor?: string;
   renderFallback?: () => React.ReactElement;
+  onAllFailed?: (failedUri: string) => void;
 }
 
 /**
@@ -44,6 +45,7 @@ export const CoverImage = React.memo(function CoverImage({
   fallbackIconSize = 20,
   fallbackIconColor,
   renderFallback,
+  onAllFailed,
 }: CoverImageProps): React.ReactElement {
   const { colors } = useTheme();
 
@@ -56,13 +58,24 @@ export const CoverImage = React.memo(function CoverImage({
   const candidatesKey = candidates.join('|');
   const [index, setIndex] = useState(0);
   const loadedUriRef = useRef<string | null>(null);
+  const failedNotifiedKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     loadedUriRef.current = null;
+    failedNotifiedKeyRef.current = null;
     setIndex(0);
   }, [candidatesKey]);
 
   const activeUri = candidates[index];
+
+  useEffect(() => {
+    if (activeUri) return;
+    if (candidates.length === 0 || !uri) return;
+    if (!onAllFailed) return;
+    if (failedNotifiedKeyRef.current === candidatesKey) return;
+    failedNotifiedKeyRef.current = candidatesKey;
+    onAllFailed(uri);
+  }, [activeUri, candidates.length, candidatesKey, onAllFailed, uri]);
 
   useEffect(() => {
     if (!activeUri) return;

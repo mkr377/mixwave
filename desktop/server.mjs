@@ -33,8 +33,26 @@ function getCachedImage(key) {
   return hit;
 }
 
+function hasValidImageMagic(buf) {
+  if (!buf || buf.length < 4) return false;
+  // JPEG (FF D8 FF)
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return true;
+  // PNG (89 50 4E 47)
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return true;
+  // GIF (47 49 46 38)
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) return true;
+  // RIFF / WebP (52 49 46 46)
+  if (buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46) return true;
+  // BMP (42 4D)
+  if (buf[0] === 0x42 && buf[1] === 0x4d) return true;
+  // AVIF / HEIC ftyp box
+  if (buf.length >= 12 && buf.slice(4, 8).toString('ascii') === 'ftyp') return true;
+  return false;
+}
+
 function setCachedImage(key, contentType, buffer) {
   if (!buffer || buffer.length === 0 || buffer.length > IMAGE_CACHE_MAX_SINGLE_BYTES) return;
+  if (!hasValidImageMagic(buffer)) return;
   const existing = imageCache.get(key);
   if (existing) {
     imageCacheTotalBytes -= existing.buffer.length;
