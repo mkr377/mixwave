@@ -45,28 +45,23 @@ function buildWebProxyUrl(targetUrl: string): string | undefined {
   }
 }
 
-function buildNativeCoverHeaders(targetUrl: string): Record<string, string> | undefined {
+interface CoverCandidate {
+  uri: string;
+  headers?: Record<string, string>;
+}
+
+function buildBiliRefererHeaders(targetUrl: string): Record<string, string> | undefined {
   if (Platform.OS === 'web') return undefined;
   if (!/^https?:\/\//i.test(targetUrl)) return undefined;
-  const headers: Record<string, string> = {
-    'User-Agent':
-      'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148',
-  };
   try {
     const host = new URL(targetUrl).hostname.toLowerCase();
     if (host.endsWith('hdslb.com') || host.endsWith('bilibili.com')) {
-      headers.Referer = 'https://www.bilibili.com/';
-    } else if (host.endsWith('gtimg.cn') || host.endsWith('qq.com')) {
-      headers.Referer = 'https://y.qq.com/';
-    } else if (host.endsWith('kuwo.cn')) {
-      headers.Referer = 'https://www.kuwo.cn/';
-    } else if (host.endsWith('126.net') || host.endsWith('163.com')) {
-      headers.Referer = 'https://music.163.com/';
+      return { Referer: 'https://www.bilibili.com/' };
     }
   } catch {
     // Ignore invalid URL.
   }
-  return headers;
+  return undefined;
 }
 
 export function buildCoverCandidates(
@@ -91,8 +86,7 @@ export function buildCoverCandidates(
   };
 
   for (const item of rawList) {
-    // *.kwcdn.kuwo.cn fails HTTPS TLS cert validation on web, iOS and Android;
-    // try HTTP first (via local proxy on web) before falling back to HTTPS.
+    // *.kwcdn.kuwo.cn fails HTTPS TLS cert validation; try HTTP first before HTTPS.
     const isKuwoHttps = /^https:\/\/[^/]*kwcdn\.kuwo\.cn\//i.test(item);
     if (isKuwoHttps) {
       const httpUrl = item.replace(/^https:\/\//i, 'http://');
@@ -119,6 +113,20 @@ export function buildCoverCandidates(
   }
 
   return expanded;
+}
+
+function buildNativeCandidateList(urls: string[]): CoverCandidate[] {
+  const list: CoverCandidate[] = [];
+  for (const u of urls) {
+    // Always try plain { uri } first on iOS/Android Fabric so RCTImageLoader
+    // never breaks on custom headers.
+    list.push({ uri: u });
+    const biliHeaders = buildBiliRefererHeaders(u);
+    if (biliHeaders) {
+      list.push({ uri: u, headers: biliHeaders });
+    }
+  }
+  return list;
 }
 
 export interface CoverImageProps {
@@ -150,27 +158,23 @@ export const CoverImage = React.memo(function CoverImage({
 
   const fallbackKey = fallbackUris ? fallbackUris.filter(Boolean).join('|') : '';
   const candidates = useMemo(
-    () => buildCoverCandidates(uri, fallbackUris),
+    () => buildNativeCandidateList(buildCoverCandidates(uri, fallbackUris)),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [uri, fallbackKey],
   );
-  const candidatesKey = candidates.join('|');
+  const candidatesKey = candidates.map((c) => `${c.uri}:${c.headers ? 'h' : 'p'}`).join('|');
   const [index, setIndex] = useState(0);
 
   useEffect(() => {
     setIndex(0);
   }, [candidatesKey]);
 
-  const activeUri = candidates[index];
-  const nativeHeaders = useMemo(
-    () => (activeUri ? buildNativeCoverHeaders(activeUri) : undefined),
-    [activeUri],
-  );
+  const active = candidates[index];
 
-  if (activeUri) {
+  if (active) {
     return (
       <Image
-        source={nativeHeaders ? { uri: activeUri, headers: nativeHeaders } : { uri: activeUri }}
+        source={active.headers ? { uri: active.uri, headers: active.headers } : { uri: active.uri }}
         onError={() => setIndex((prev) => prev + 1)}
         style={style}
       />
