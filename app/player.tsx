@@ -1,8 +1,9 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  BackHandler,
+  FlatList,
   Image,
-  Modal,
   PanResponder,
   Platform,
   Pressable,
@@ -12,12 +13,13 @@ import {
   TextInput,
   View,
   useWindowDimensions,
+  type ListRenderItemInfo,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { BlurView } from 'expo-blur';
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
-import type { LrcLine } from '../src/core/models';
+import type { LrcLine, UnifiedTrack } from '../src/core/models';
 import {
   findCurrentLineIndex,
   parseLrcDocument,
@@ -43,6 +45,235 @@ import { getDownloadManager } from '../src/services/downloadService';
 import { enrichMissingTrackCovers } from '../src/services/coverEnrichService';
 import { formatDuration } from '../src/utils/format';
 
+const QUEUE_ROW_HEIGHT = 60;
+
+interface QueueRowItemProps {
+  item: UnifiedTrack;
+  index: number;
+  active: boolean;
+  accentColor: string;
+  labelColor: string;
+  label2Color: string;
+  separatorColor: string;
+  fillSecondaryColor: string;
+  onSelect: (index: number) => void;
+  onRemove: (index: number) => void;
+}
+
+const QueueRowItem = React.memo(function QueueRowItem({
+  item,
+  index,
+  active,
+  accentColor,
+  labelColor,
+  label2Color,
+  separatorColor,
+  fillSecondaryColor,
+  onSelect,
+  onRemove,
+}: QueueRowItemProps): React.ReactElement {
+  return (
+    <View style={[styles.queueRow, { borderBottomColor: separatorColor }]}>
+      <Pressable
+        accessibilityRole="button"
+        onPress={() => onSelect(index)}
+        style={({ pressed }) => [
+          styles.queueRowMain,
+          pressed && { opacity: 0.72 },
+        ]}
+      >
+        <Ionicons
+          name={active ? 'volume-high' : 'musical-note-outline'}
+          size={18}
+          color={active ? accentColor : label2Color}
+        />
+        <View style={styles.queueRowText}>
+          <Text
+            allowFontScaling
+            numberOfLines={1}
+            style={[
+              styles.queueRowTitle,
+              { color: active ? accentColor : labelColor },
+            ]}
+          >
+            {item.meta.title}
+          </Text>
+          <Text
+            allowFontScaling
+            numberOfLines={1}
+            style={[styles.queueRowMeta, { color: label2Color }]}
+          >
+            {item.meta.artists.join(' / ')}
+          </Text>
+        </View>
+      </Pressable>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="从队列移除"
+        hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+        onPress={() => onRemove(index)}
+        style={({ pressed }) => [
+          styles.headerButton,
+          pressed && [
+            styles.headerButtonPressed,
+            { backgroundColor: fillSecondaryColor },
+          ],
+        ]}
+      >
+        <Ionicons name="trash-outline" size={18} color={label2Color} />
+      </Pressable>
+    </View>
+  );
+});
+
+interface PlayerQueueOverlayProps {
+  isDesktop: boolean;
+  bottomInset: number;
+}
+
+const PlayerQueueOverlay = React.memo(function PlayerQueueOverlay({
+  isDesktop,
+  bottomInset,
+}: PlayerQueueOverlayProps): React.ReactElement | null {
+  const { colors } = useTheme();
+  const { height: windowHeight } = useWindowDimensions();
+  const showQueue = usePlayerStore((s) => s.showQueue);
+  const setShowQueue = usePlayerStore((s) => s.setShowQueue);
+  const queue = usePlayerStore((s) => s.queue);
+  const currentIndex = usePlayerStore((s) => s.currentIndex);
+
+  const handleClose = useCallback(() => {
+    setShowQueue(false);
+  }, [setShowQueue]);
+
+  const handleSelect = useCallback(
+    (index: number) => {
+      void getPlayerEngine().playIndex(index);
+      setShowQueue(false);
+    },
+    [setShowQueue],
+  );
+
+  const handleRemove = useCallback((index: number) => {
+    getPlayerEngine().removeFromQueue(index);
+  }, []);
+
+  const renderItem = useCallback(
+    ({ item, index }: ListRenderItemInfo<UnifiedTrack>) => (
+      <QueueRowItem
+        item={item}
+        index={index}
+        active={index === currentIndex}
+        accentColor={colors.accentText}
+        labelColor={colors.label}
+        label2Color={colors.label2}
+        separatorColor={colors.separator}
+        fillSecondaryColor={colors.fillSecondary}
+        onSelect={handleSelect}
+        onRemove={handleRemove}
+      />
+    ),
+    [
+      colors.accentText,
+      colors.fillSecondary,
+      colors.label,
+      colors.label2,
+      colors.separator,
+      currentIndex,
+      handleRemove,
+      handleSelect,
+    ],
+  );
+
+  const keyExtractor = useCallback(
+    (item: UnifiedTrack, index: number) => `${item.canonicalKey}_${index}`,
+    [],
+  );
+
+  const getItemLayout = useCallback(
+    (_data: ArrayLike<UnifiedTrack> | null | undefined, index: number) => ({
+      length: QUEUE_ROW_HEIGHT,
+      offset: QUEUE_ROW_HEIGHT * index,
+      index,
+    }),
+    [],
+  );
+
+  if (!showQueue) return null;
+
+  const initialScrollIndex =
+    queue.length > 0 && currentIndex >= 0 && currentIndex < queue.length
+      ? Math.max(0, currentIndex - 2)
+      : undefined;
+
+  const sheetPaddingBottom = isDesktop
+    ? spacing.xxl
+    : Math.max(spacing.xxl, bottomInset + spacing.md);
+  const maxSheetHeight = Math.round(windowHeight * (isDesktop ? 0.76 : 0.72));
+  const desiredHeight = Math.min(
+    maxSheetHeight,
+    Math.max(220, queue.length * QUEUE_ROW_HEIGHT + 104 + sheetPaddingBottom),
+  );
+
+  return (
+    <View style={[styles.overlayRoot, isDesktop && styles.queueRootDesktop]}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="关闭播放队列"
+        style={[styles.queueBackdrop, { backgroundColor: colors.scrim }]}
+        onPress={handleClose}
+      />
+      <GlassSurface
+        style={[
+          styles.queueSheet,
+          isDesktop && styles.queueSheetDesktop,
+          { height: desiredHeight, paddingBottom: sheetPaddingBottom },
+        ]}
+        borderRadius={radii.lg}
+        intensity={70}
+      >
+        <View style={[styles.queueHandle, { backgroundColor: colors.separator }]} />
+        <View style={styles.queueHeader}>
+          <Text allowFontScaling style={[styles.queueTitle, { color: colors.label }]}>
+            播放队列 · {queue.length}
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="关闭"
+            hitSlop={{ top: 14, bottom: 14, left: 16, right: 16 }}
+            pressRetentionOffset={{ top: 20, bottom: 20, left: 20, right: 20 }}
+            onPress={handleClose}
+            style={({ pressed }) => [
+              styles.headerButton,
+              pressed && [
+                styles.headerButtonPressed,
+                { backgroundColor: colors.fillSecondary },
+              ],
+            ]}
+          >
+            <Ionicons name="close" size={22} color={colors.label2} />
+          </Pressable>
+        </View>
+        <FlatList
+          data={queue}
+          renderItem={renderItem}
+          keyExtractor={keyExtractor}
+          getItemLayout={getItemLayout}
+          initialScrollIndex={initialScrollIndex}
+          initialNumToRender={16}
+          maxToRenderPerBatch={16}
+          windowSize={7}
+          removeClippedSubviews={Platform.OS !== 'web'}
+          keyboardShouldPersistTaps="handled"
+          style={styles.queueList}
+          contentContainerStyle={styles.queueListContent}
+          showsVerticalScrollIndicator={false}
+        />
+      </GlassSurface>
+    </View>
+  );
+});
+
 export default function PlayerScreen(): React.ReactElement {
   const router = useRouter();
   const { colors, isDark } = useTheme();
@@ -51,7 +282,7 @@ export default function PlayerScreen(): React.ReactElement {
   const { isDesktop } = useResponsive();
   const topInset = isDesktop
     ? spacing.sm
-    : Math.max(insets.top, Platform.OS === 'ios' ? 56 : 16);
+    : Math.max(insets.top + (Platform.OS === 'ios' ? 4 : 0), Platform.OS === 'ios' ? 62 : 16);
   const bottomInset = isDesktop ? 0 : insets.bottom;
   const handleClosePlayer = () => {
     if (router.canGoBack()) {
@@ -65,8 +296,6 @@ export default function PlayerScreen(): React.ReactElement {
     : Math.min(width - 88, 300);
 
   const track = usePlayerStore((s) => s.currentTrack);
-  const queue = usePlayerStore((s) => s.queue);
-  const currentIndex = usePlayerStore((s) => s.currentIndex);
   const isPlaying = usePlayerStore((s) => s.isPlaying);
   const isLoading = usePlayerStore((s) => s.isLoading);
   const positionMs = usePlayerStore((s) => s.positionMs);
@@ -75,7 +304,6 @@ export default function PlayerScreen(): React.ReactElement {
   const shuffle = usePlayerStore((s) => s.shuffle);
   const localUri = usePlayerStore((s) => s.currentLocalUri);
   const error = usePlayerStore((s) => s.error);
-  const showQueue = usePlayerStore((s) => s.showQueue);
   const setShowQueue = usePlayerStore((s) => s.setShowQueue);
 
   const favorites = useLibraryStore((s) => s.favorites);
@@ -213,6 +441,22 @@ export default function PlayerScreen(): React.ReactElement {
       void enrichMissingTrackCovers([track], 1);
     }
   }, [effectiveCoverUrl, track]);
+
+  useEffect(() => {
+    if (Platform.OS !== 'android') return;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (usePlayerStore.getState().showQueue) {
+        setShowQueue(false);
+        return true;
+      }
+      if (showPlaylistPicker) {
+        setShowPlaylistPicker(false);
+        return true;
+      }
+      return false;
+    });
+    return () => sub.remove();
+  }, [setShowQueue, showPlaylistPicker]);
 
   if (!track) {
     return (
@@ -605,13 +849,20 @@ export default function PlayerScreen(): React.ReactElement {
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="收起播放页"
-            hitSlop={12}
+            hitSlop={{ top: 18, bottom: 18, left: 20, right: 22 }}
+            pressRetentionOffset={{ top: 24, bottom: 24, left: 24, right: 24 }}
             onPress={handleClosePlayer}
-            style={styles.headerButton}
+            style={({ pressed }) => [
+              styles.headerButton,
+              pressed && [
+                styles.headerButtonPressed,
+                { backgroundColor: colors.fillSecondary },
+              ],
+            ]}
           >
             <Ionicons name="chevron-down" size={26} color={colors.label} />
           </Pressable>
-          <View style={styles.headerCenter}>
+          <View pointerEvents="none" style={styles.headerCenter}>
             <Text allowFontScaling style={[styles.headerTitle, { color: colors.label }]}>
               正在播放
             </Text>
@@ -624,8 +875,16 @@ export default function PlayerScreen(): React.ReactElement {
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="播放队列"
+            hitSlop={{ top: 18, bottom: 18, left: 22, right: 20 }}
+            pressRetentionOffset={{ top: 24, bottom: 24, left: 24, right: 24 }}
             onPress={() => setShowQueue(true)}
-            style={styles.headerButton}
+            style={({ pressed }) => [
+              styles.headerButton,
+              pressed && [
+                styles.headerButtonPressed,
+                { backgroundColor: colors.fillSecondary },
+              ],
+            ]}
           >
             <Ionicons name="list-outline" size={25} color={colors.label} />
           </Pressable>
@@ -650,111 +909,10 @@ export default function PlayerScreen(): React.ReactElement {
         )}
       </View>
 
-      <Modal
-        visible={showQueue}
-        transparent
-        statusBarTranslucent
-        animationType="fade"
-        onRequestClose={() => setShowQueue(false)}
-      >
-        <View style={[styles.queueRoot, isDesktop && styles.queueRootDesktop]}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="关闭播放队列"
-            style={[styles.queueBackdrop, { backgroundColor: colors.scrim }]}
-            onPress={() => setShowQueue(false)}
-          />
-          <GlassSurface
-            style={[styles.queueSheet, isDesktop && styles.queueSheetDesktop]}
-            borderRadius={radii.lg}
-            intensity={70}
-          >
-            <View style={[styles.queueHandle, { backgroundColor: colors.separator }]} />
-            <View style={styles.queueHeader}>
-              <Text allowFontScaling style={[styles.queueTitle, { color: colors.label }]}>
-                播放队列 · {queue.length}
-              </Text>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="关闭"
-                onPress={() => setShowQueue(false)}
-                style={styles.headerButton}
-              >
-                <Ionicons name="close" size={22} color={colors.label2} />
-              </Pressable>
-            </View>
-            <ScrollView
-              style={styles.queueList}
-              contentContainerStyle={styles.queueListContent}
-              showsVerticalScrollIndicator={false}
-            >
-              {queue.map((item, index) => {
-                const active = index === currentIndex;
-                return (
-                  <View
-                    key={`${item.canonicalKey}_${index}`}
-                    style={[
-                      styles.queueRow,
-                      { borderBottomColor: colors.separator },
-                    ]}
-                  >
-                    <Pressable
-                      accessibilityRole="button"
-                      onPress={() => {
-                        void getPlayerEngine().playIndex(index);
-                        setShowQueue(false);
-                      }}
-                      style={styles.queueRowMain}
-                    >
-                      <Ionicons
-                        name={active ? 'volume-high' : 'musical-note-outline'}
-                        size={18}
-                        color={active ? colors.accentText : colors.label2}
-                      />
-                      <View style={styles.queueRowText}>
-                        <Text
-                          allowFontScaling
-                          numberOfLines={1}
-                          style={[
-                            styles.queueRowTitle,
-                            { color: active ? colors.accentText : colors.label },
-                          ]}
-                        >
-                          {item.meta.title}
-                        </Text>
-                        <Text
-                          allowFontScaling
-                          numberOfLines={1}
-                          style={[styles.queueRowMeta, { color: colors.label2 }]}
-                        >
-                          {item.meta.artists.join(' / ')}
-                        </Text>
-                      </View>
-                    </Pressable>
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel="从队列移除"
-                      onPress={() => getPlayerEngine().removeFromQueue(index)}
-                      style={styles.headerButton}
-                    >
-                      <Ionicons name="trash-outline" size={18} color={colors.label2} />
-                    </Pressable>
-                  </View>
-                );
-              })}
-            </ScrollView>
-          </GlassSurface>
-        </View>
-      </Modal>
+      <PlayerQueueOverlay isDesktop={isDesktop} bottomInset={bottomInset} />
 
-      <Modal
-        visible={showPlaylistPicker}
-        transparent
-        statusBarTranslucent
-        animationType="fade"
-        onRequestClose={() => setShowPlaylistPicker(false)}
-      >
-        <View style={[styles.queueRoot, isDesktop && styles.queueRootDesktop]}>
+      {showPlaylistPicker ? (
+        <View style={[styles.overlayRoot, isDesktop && styles.queueRootDesktop]}>
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="关闭添加到歌单"
@@ -762,7 +920,11 @@ export default function PlayerScreen(): React.ReactElement {
             onPress={() => setShowPlaylistPicker(false)}
           />
           <GlassSurface
-            style={[styles.queueSheet, isDesktop && styles.queueSheetDesktop]}
+            style={[
+              styles.queueSheet,
+              isDesktop && styles.queueSheetDesktop,
+              !isDesktop && { paddingBottom: Math.max(spacing.xxl, bottomInset + spacing.md) },
+            ]}
             borderRadius={radii.lg}
             intensity={70}
           >
@@ -774,8 +936,16 @@ export default function PlayerScreen(): React.ReactElement {
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="关闭"
+                hitSlop={{ top: 14, bottom: 14, left: 16, right: 16 }}
+                pressRetentionOffset={{ top: 20, bottom: 20, left: 20, right: 20 }}
                 onPress={() => setShowPlaylistPicker(false)}
-                style={styles.headerButton}
+                style={({ pressed }) => [
+                  styles.headerButton,
+                  pressed && [
+                    styles.headerButtonPressed,
+                    { backgroundColor: colors.fillSecondary },
+                  ],
+                ]}
               >
                 <Ionicons name="close" size={22} color={colors.label2} />
               </Pressable>
@@ -836,9 +1006,10 @@ export default function PlayerScreen(): React.ReactElement {
             ) : null}
 
             <ScrollView
-              style={styles.queueList}
+              style={styles.playlistScroll}
               contentContainerStyle={styles.queueListContent}
               showsVerticalScrollIndicator={false}
+              keyboardShouldPersistTaps="handled"
             >
               {playlists.length === 0 ? (
                 <Text
@@ -893,7 +1064,7 @@ export default function PlayerScreen(): React.ReactElement {
             </ScrollView>
           </GlassSurface>
         </View>
-      </Modal>
+      ) : null}
     </View>
   );
 }
@@ -926,6 +1097,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     paddingHorizontal: spacing.sm,
     height: 56,
+    zIndex: 10,
   },
   headerDesktop: {
     paddingHorizontal: spacing.xl,
@@ -1008,8 +1180,13 @@ const styles = StyleSheet.create({
   headerButton: {
     width: touchTarget.minWidth,
     height: touchTarget.minHeight,
+    borderRadius: touchTarget.minWidth / 2,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  headerButtonPressed: {
+    opacity: 0.72,
+    transform: [{ scale: 0.94 }],
   },
   headerCenter: {
     flex: 1,
@@ -1209,8 +1386,10 @@ const styles = StyleSheet.create({
   lyricInactive: {
     ...typeScale.subhead,
   },
-  queueRoot: {
-    flex: 1,
+  overlayRoot: {
+    ...StyleSheet.absoluteFillObject,
+    zIndex: 100,
+    elevation: 20,
     justifyContent: 'flex-end',
   },
   queueBackdrop: {
@@ -1240,6 +1419,10 @@ const styles = StyleSheet.create({
     ...typeScale.title3,
   },
   queueList: {
+    flex: 1,
+    paddingHorizontal: spacing.lg,
+  },
+  playlistScroll: {
     paddingHorizontal: spacing.lg,
   },
   queueListContent: {
@@ -1248,7 +1431,7 @@ const styles = StyleSheet.create({
   queueRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    minHeight: 60,
+    height: QUEUE_ROW_HEIGHT,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
   queueRowMain: {
