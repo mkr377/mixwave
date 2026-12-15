@@ -293,6 +293,7 @@ export function ReorderTracksModal({
   const dragToRef = useRef<number | null>(null);
   const grabTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const awaitingCommitRef = useRef(false);
+  const preserveScrollOffsetRef = useRef<number | null>(null);
 
   const tracksRef = useRef(tracks);
   tracksRef.current = tracks;
@@ -308,11 +309,24 @@ export function ReorderTracksModal({
     }
   }, []);
 
-  // Dismiss the floating card on the exact commit that receives the reordered list.
+  // Dismiss the floating card on the exact commit that receives the reordered list,
+  // and keep the scroll position anchored when pinning an item to top.
   useLayoutEffect(() => {
-    if (!awaitingCommitRef.current) return;
-    awaitingCommitRef.current = false;
-    setDragState(null);
+    if (awaitingCommitRef.current) {
+      awaitingCommitRef.current = false;
+      setDragState(null);
+    }
+    if (preserveScrollOffsetRef.current !== null) {
+      const targetOffset = preserveScrollOffsetRef.current;
+      preserveScrollOffsetRef.current = null;
+      scrollOffsetRef.current = targetOffset;
+      flatListRef.current?.scrollToOffset({ offset: targetOffset, animated: false });
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => {
+          flatListRef.current?.scrollToOffset({ offset: targetOffset, animated: false });
+        });
+      }
+    }
   }, [tracks]);
 
   const handleScroll = useCallback((e: NativeSyntheticEvent<NativeScrollEvent>) => {
@@ -401,6 +415,13 @@ export function ReorderTracksModal({
 
   const handlePinToTop = useCallback((idx: number) => {
     if (idx <= 0) return;
+    preserveScrollOffsetRef.current = scrollOffsetRef.current;
+    if (Platform.OS === 'web' && typeof document !== 'undefined') {
+      const active = document.activeElement as HTMLElement | null;
+      if (active && typeof active.blur === 'function') {
+        active.blur();
+      }
+    }
     onReorderRef.current(idx, 0);
   }, []);
 
@@ -571,6 +592,7 @@ export function ReorderTracksModal({
             windowSize={5}
             removeClippedSubviews={false}
             showsVerticalScrollIndicator
+            style={Platform.OS === 'web' ? ({ overflowAnchor: 'none' } as never) : undefined}
             contentContainerStyle={styles.listContent}
           />
 
