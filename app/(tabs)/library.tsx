@@ -114,6 +114,7 @@ export default function LibraryScreen(): React.ReactElement {
 
   const [section, setSection] = useState<SectionKey>('all');
   const [offlineOnly, setOfflineOnly] = useState(false);
+  const [libraryQuery, setLibraryQuery] = useState('');
   const [favoritesExpanded, setFavoritesExpanded] = useState(false);
   const [recentExpanded, setRecentExpanded] = useState(false);
   const [expandedPlaylistId, setExpandedPlaylistId] = useState<string | null>(null);
@@ -262,12 +263,38 @@ export default function LibraryScreen(): React.ReactElement {
     return list;
   }, [coverPickerMeta]);
 
+  const normalizedQuery = libraryQuery.trim().toLowerCase();
+  const isSearchingLibrary = normalizedQuery.length > 0;
+
+  const matchesTrackQuery = (track: UnifiedTrack): boolean => {
+    if (!isSearchingLibrary) return true;
+    const haystack = [
+      track.meta.title,
+      track.meta.artists.join(' '),
+      track.meta.album ?? '',
+    ]
+      .join(' ')
+      .toLowerCase();
+    return haystack.includes(normalizedQuery);
+  };
+
   const isOfflineReady = (track: UnifiedTrack) => downloadedKeys.has(track.canonicalKey);
   const filterTracks = (tracks: UnifiedTrack[]) =>
-    offlineOnly ? tracks.filter(isOfflineReady) : tracks;
+    tracks.filter(
+      (track) => (!offlineOnly || isOfflineReady(track)) && matchesTrackQuery(track),
+    );
 
   const visibleFavorites = filterTracks(favorites);
   const visibleRecent = filterTracks(recentTracks);
+  const visibleDownloads = useMemo(() => {
+    if (!isSearchingLibrary) return downloadRecords;
+    return downloadRecords.filter((record) => {
+      const haystack = [record.title, record.artists.join(' '), record.album ?? '']
+        .join(' ')
+        .toLowerCase();
+      return haystack.includes(normalizedQuery);
+    });
+  }, [downloadRecords, isSearchingLibrary, normalizedQuery]);
 
   const openImportModal = () => {
     setImportError(null);
@@ -394,17 +421,53 @@ export default function LibraryScreen(): React.ReactElement {
     );
   };
 
-  const showFavorites = section === 'all' || section === 'favorites';
-  const showPlaylists = section === 'all' || section === 'playlists';
-  const showDownloads = section === 'all' || section === 'downloads';
-  const showRecent = section === 'all' || section === 'recent';
-
   const visiblePlaylists = playlists
-    .map((playlist) => ({
-      ...playlist,
-      tracks: filterTracks(playlist.tracks),
-    }))
-    .filter((playlist) => (offlineOnly ? playlist.tracks.length > 0 : true));
+    .map((playlist) => {
+      const nameMatches =
+        isSearchingLibrary && playlist.name.toLowerCase().includes(normalizedQuery);
+      const tracks = nameMatches
+        ? offlineOnly
+          ? playlist.tracks.filter(isOfflineReady)
+          : playlist.tracks
+        : filterTracks(playlist.tracks);
+      return {
+        ...playlist,
+        tracks,
+        _nameMatches: nameMatches,
+      };
+    })
+    .filter((playlist) =>
+      isSearchingLibrary
+        ? playlist._nameMatches || playlist.tracks.length > 0
+        : offlineOnly
+          ? playlist.tracks.length > 0
+          : true,
+    );
+
+  const showFavorites =
+    (section === 'all' || section === 'favorites') &&
+    (!isSearchingLibrary || visibleFavorites.length > 0);
+  const showPlaylists =
+    (section === 'all' || section === 'playlists') &&
+    (!isSearchingLibrary || visiblePlaylists.length > 0);
+  const showDownloads =
+    (section === 'all' || section === 'downloads') &&
+    (!isSearchingLibrary || visibleDownloads.length > 0);
+  const showRecent =
+    (section === 'all' || section === 'recent') &&
+    (!isSearchingLibrary || visibleRecent.length > 0);
+
+  const totalSearchHits = isSearchingLibrary
+    ? visibleFavorites.length +
+      visiblePlaylists.reduce((sum, p) => sum + p.tracks.length, 0) +
+      visibleDownloads.length +
+      visibleRecent.length
+    : 0;
+  const hasAnySearchMatch =
+    visibleFavorites.length > 0 ||
+    visiblePlaylists.length > 0 ||
+    visibleDownloads.length > 0 ||
+    visibleRecent.length > 0;
 
   const collectTrackCovers = (tracks: UnifiedTrack[], limit = 8): string[] => {
     const out: string[] = [];
@@ -544,7 +607,46 @@ export default function LibraryScreen(): React.ReactElement {
           </View>
         </View>
 
-        {isDesktop && section === 'all' ? (
+        <View
+          style={[
+            styles.librarySearchBar,
+            { backgroundColor: colors.bgCell, borderColor: colors.separator },
+          ]}
+        >
+          <Ionicons name="search" size={17} color={colors.label3} />
+          <TextInput
+            value={libraryQuery}
+            onChangeText={setLibraryQuery}
+            placeholder="搜索音乐库（歌名、歌手、专辑、歌单）"
+            placeholderTextColor={colors.label3}
+            returnKeyType="search"
+            clearButtonMode="never"
+            style={[
+              styles.librarySearchInput,
+              { color: colors.label },
+              Platform.OS === 'web' ? ({ outlineStyle: 'none' } as never) : null,
+            ]}
+          />
+          {isSearchingLibrary ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="清空音乐库搜索"
+              hitSlop={8}
+              onPress={() => setLibraryQuery('')}
+              style={styles.librarySearchClear}
+            >
+              <Ionicons name="close-circle" size={18} color={colors.label3} />
+            </Pressable>
+          ) : null}
+        </View>
+
+        {isSearchingLibrary && hasAnySearchMatch ? (
+          <Text allowFontScaling style={[styles.searchSummaryText, { color: colors.label2 }]}>
+            音乐库匹配结果 · 共 {totalSearchHits} 项
+          </Text>
+        ) : null}
+
+        {isDesktop && section === 'all' && !isSearchingLibrary ? (
           <View style={styles.desktopStatsGrid}>
             <Pressable
               accessibilityRole="button"
@@ -672,6 +774,24 @@ export default function LibraryScreen(): React.ReactElement {
           })}
         </ScrollView>
 
+        {isSearchingLibrary && !hasAnySearchMatch ? (
+          <GlassSurface style={styles.emptyCard} borderRadius={radii.lg}>
+            <Ionicons name="search-outline" size={24} color={colors.label2} />
+            <Text allowFontScaling style={[styles.emptyText, { color: colors.label2 }]}>
+              未在音乐库中找到与「{libraryQuery.trim()}」相关的歌曲或歌单
+            </Text>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => setLibraryQuery('')}
+              style={[styles.emptySearchResetBtn, { backgroundColor: colors.fillSecondary }]}
+            >
+              <Text allowFontScaling style={[styles.emptySearchResetText, { color: colors.accentText }]}>
+                清空搜索
+              </Text>
+            </Pressable>
+          </GlassSurface>
+        ) : null}
+
         {showFavorites ? (
           <View style={styles.section}>
             <View style={styles.sectionHeader}>
@@ -691,7 +811,7 @@ export default function LibraryScreen(): React.ReactElement {
               </GlassSurface>
             ) : (
               (() => {
-                const expanded = favoritesExpanded;
+                const expanded = isSearchingLibrary || favoritesExpanded;
                 const visibleFavCovers = collectTrackCovers(visibleFavorites);
                 const firstFavCover =
                   favoritesCoverUrl ?? visibleFavCovers[0] ?? favoritesCoverCandidates[0];
@@ -830,7 +950,7 @@ export default function LibraryScreen(): React.ReactElement {
               </GlassSurface>
             ) : (
               visiblePlaylists.map((playlist) => {
-                const expanded = expandedPlaylistId === playlist.id;
+                const expanded = isSearchingLibrary || expandedPlaylistId === playlist.id;
                 const trackCovers = collectTrackCovers(playlist.tracks);
                 const displayCover = playlist.coverUrl ?? trackCovers[0];
                 return (
@@ -1026,7 +1146,7 @@ export default function LibraryScreen(): React.ReactElement {
                 </Pressable>
               ) : null}
             </View>
-            {downloadRecords.length === 0 ? (
+            {visibleDownloads.length === 0 ? (
               <GlassSurface style={styles.emptyCard} borderRadius={radii.lg}>
                 <Ionicons name="download-outline" size={24} color={colors.label2} />
                 <Text allowFontScaling style={[styles.emptyText, { color: colors.label2 }]}>
@@ -1035,7 +1155,7 @@ export default function LibraryScreen(): React.ReactElement {
               </GlassSurface>
             ) : (
               <View style={[styles.listCard, { backgroundColor: colors.bgCell, borderColor: colors.separator }]}>
-                {downloadRecords.map((record) => {
+                {visibleDownloads.map((record) => {
                   const completed = record.status === 'completed';
                   const failed = record.status === 'failed';
                   const active = record.status === 'downloading' || record.status === 'queued';
@@ -1167,7 +1287,7 @@ export default function LibraryScreen(): React.ReactElement {
               </GlassSurface>
             ) : (
               (() => {
-                const expanded = recentExpanded;
+                const expanded = isSearchingLibrary || recentExpanded;
                 const visibleRecentCovers = collectTrackCovers(visibleRecent);
                 const firstRecentCover = visibleRecentCovers[0] ?? recentCoverCandidates[0];
                 return (
@@ -1543,6 +1663,37 @@ const styles = StyleSheet.create({
   pageWrap: {
     width: '100%',
     gap: spacing.md,
+  },
+  librarySearchBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    borderRadius: radii.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: spacing.md,
+    minHeight: 42,
+  },
+  librarySearchInput: {
+    flex: 1,
+    ...typeScale.subhead,
+    paddingVertical: spacing.xs,
+  },
+  librarySearchClear: {
+    padding: 2,
+  },
+  searchSummaryText: {
+    ...typeScale.caption1,
+    marginTop: -spacing.xs,
+  },
+  emptySearchResetBtn: {
+    marginTop: spacing.xs,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.xs,
+    borderRadius: 999,
+  },
+  emptySearchResetText: {
+    ...typeScale.footnote,
+    fontWeight: '600',
   },
   titleRow: {
     flexDirection: 'row',
