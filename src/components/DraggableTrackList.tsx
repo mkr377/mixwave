@@ -17,7 +17,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import type { UnifiedTrack } from '../core/models';
-import { useTheme } from '../theme';
+import { DESKTOP_PLAYER_BAR_HEIGHT, useResponsive, useTheme } from '../theme';
 import { radii, spacing, typeScale } from '../theme/tokens';
 import { TapFeedbackOverlay, useTapFeedback } from './TapFeedback';
 
@@ -174,10 +174,14 @@ const DraggableRow = React.memo(function DraggableRow({
           triggerTap();
           onPlayTrack(track, index);
         }}
-        style={[
-          styles.mainPress,
-          Platform.OS === 'web' && onPlayTrack ? ({ cursor: 'pointer' } as never) : null,
-        ]}
+        style={(state) => {
+          const hovered = (state as { hovered?: boolean }).hovered;
+          return [
+            styles.mainPress,
+            hovered && !isDraggingAny ? { backgroundColor: colors.fillSecondary } : null,
+            Platform.OS === 'web' && onPlayTrack ? ({ cursor: 'pointer' } as never) : null,
+          ];
+        }}
       >
         <View style={styles.indexBadge}>
           {isCurrent ? (
@@ -255,6 +259,7 @@ export function ReorderTracksModal({
   onClose,
 }: ReorderTracksModalProps): React.ReactElement {
   const { colors } = useTheme();
+  const { isDesktop } = useResponsive();
   const insets = useSafeAreaInsets();
   const flatListRef = useRef<FlatList<UnifiedTrack>>(null);
   const [dragState, setDragState] = useState<{
@@ -403,6 +408,28 @@ export function ReorderTracksModal({
     onPlayTrackRef.current?.(track, idx);
   }, []);
 
+  // Guard Web drags if mouse/pointer is released outside the window or Escape is pressed,
+  // so dragState never gets stuck and disables row click-to-play.
+  useEffect(() => {
+    if (Platform.OS !== 'web' || !dragState || typeof window === 'undefined') return;
+    const finish = () => {
+      handleDragEnd();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') handleDragEnd();
+    };
+    window.addEventListener('pointerup', finish);
+    window.addEventListener('mouseup', finish);
+    window.addEventListener('blur', finish);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointerup', finish);
+      window.removeEventListener('mouseup', finish);
+      window.removeEventListener('blur', finish);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [dragState, handleDragEnd]);
+
   const getItemLayout = useCallback(
     (_data: ArrayLike<UnifiedTrack> | null | undefined, index: number) => ({
       length: ROW_HEIGHT,
@@ -465,26 +492,27 @@ export function ReorderTracksModal({
     ],
   );
 
-  const topPad = Math.max(insets.top, Platform.OS === 'ios' ? 54 : 16);
+  const topPad = isDesktop ? spacing.sm : Math.max(insets.top, Platform.OS === 'ios' ? 54 : 16);
 
-  return (
-    <Modal
-      visible={visible}
-      animationType="slide"
-      presentationStyle="fullScreen"
-      onRequestClose={onClose}
-    >
+  const modalContent = (
       <View
         style={[
           styles.modalRoot,
+          isDesktop && styles.modalRootDesktop,
           {
             backgroundColor: colors.bgGrouped,
             paddingTop: topPad,
-            paddingBottom: insets.bottom,
+            paddingBottom: isDesktop ? 0 : insets.bottom,
           },
         ]}
       >
-        <View style={[styles.topBar, { borderBottomColor: colors.separator }]}>
+        <View
+          style={[
+            styles.topBar,
+            isDesktop && styles.desktopInner,
+            { borderBottomColor: colors.separator },
+          ]}
+        >
           <View style={styles.topBarLeft}>
             <Text allowFontScaling numberOfLines={1} style={[styles.topTitle, { color: colors.label }]}>
               排序 · {title}
@@ -527,7 +555,7 @@ export function ReorderTracksModal({
           </View>
         </View>
 
-        <View style={styles.listStage}>
+        <View style={[styles.listStage, isDesktop && styles.desktopInner]}>
           <FlatList
             ref={flatListRef}
             data={tracks}
@@ -587,6 +615,25 @@ export function ReorderTracksModal({
           ) : null}
         </View>
       </View>
+  );
+
+  if (isDesktop && Platform.OS === 'web') {
+    if (!visible) return <></>;
+    return (
+      <View style={[styles.desktopOverlay, { backgroundColor: colors.bgGrouped }]}>
+        {modalContent}
+      </View>
+    );
+  }
+
+  return (
+    <Modal
+      visible={visible}
+      animationType="slide"
+      presentationStyle="fullScreen"
+      onRequestClose={onClose}
+    >
+      {modalContent}
     </Modal>
   );
 }
@@ -594,6 +641,21 @@ export function ReorderTracksModal({
 const styles = StyleSheet.create({
   modalRoot: {
     flex: 1,
+  },
+  modalRootDesktop: {
+    alignItems: 'center',
+  },
+  desktopOverlay: {
+    position: 'fixed' as never,
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: DESKTOP_PLAYER_BAR_HEIGHT,
+    zIndex: 80,
+  },
+  desktopInner: {
+    width: '100%',
+    maxWidth: 920,
   },
   topBar: {
     flexDirection: 'row',
@@ -657,7 +719,9 @@ const styles = StyleSheet.create({
     flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
+    minHeight: ROW_HEIGHT,
     height: '100%',
+    borderRadius: radii.sm,
   },
   floatingCard: {
     position: 'absolute',

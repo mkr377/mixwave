@@ -1,5 +1,8 @@
 import { Platform } from 'react-native';
 
+const HOST_COOLDOWN_MS = 2 * 60 * 1000;
+const failedHosts = new Map<string, number>();
+
 export function normalizeCoverUri(raw?: string | null): string | undefined {
   if (!raw) return undefined;
   const trimmed = raw.trim();
@@ -7,6 +10,54 @@ export function normalizeCoverUri(raw?: string | null): string | undefined {
   if (trimmed.startsWith('//')) return `https:${trimmed}`;
   if (/^(https?:|data:|file:|blob:)/i.test(trimmed)) return trimmed;
   return undefined;
+}
+
+function extractTargetHost(uri: string): string | null {
+  try {
+    const parsed = new URL(uri, 'http://127.0.0.1');
+    if (parsed.pathname === '/__proxy') {
+      const inner = parsed.searchParams.get('url');
+      if (inner) {
+        return new URL(inner).hostname.toLowerCase();
+      }
+    }
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.hostname.toLowerCase();
+    }
+  } catch {
+    // Ignore malformed URIs.
+  }
+  return null;
+}
+
+export function markCoverHostFailed(uri?: string | null, now = Date.now()): void {
+  if (!uri) return;
+  const host = extractTargetHost(uri);
+  if (!host) return;
+  failedHosts.set(host, now + HOST_COOLDOWN_MS);
+}
+
+export function markCoverHostSuccess(uri?: string | null): void {
+  if (!uri) return;
+  const host = extractTargetHost(uri);
+  if (!host) return;
+  failedHosts.delete(host);
+}
+
+export function isCoverHostCoolingDown(uri: string, now = Date.now()): boolean {
+  const host = extractTargetHost(uri);
+  if (!host) return false;
+  const until = failedHosts.get(host);
+  if (!until) return false;
+  if (until <= now) {
+    failedHosts.delete(host);
+    return false;
+  }
+  return true;
+}
+
+export function resetCoverHostHealth(): void {
+  failedHosts.clear();
 }
 
 function buildWebProxyUrl(targetUrl: string): string | undefined {
@@ -39,6 +90,20 @@ const METING_MIRRORS = [
   'https://api.injahow.cn/meting/',
 ];
 
+function orderedMetingMirrors(): string[] {
+  const healthy: string[] = [];
+  const cooling: string[] = [];
+  const now = Date.now();
+  for (const mirror of METING_MIRRORS) {
+    if (isCoverHostCoolingDown(mirror, now)) {
+      cooling.push(mirror);
+    } else {
+      healthy.push(mirror);
+    }
+  }
+  return [...healthy, ...cooling];
+}
+
 export function buildCoverCandidates(
   uri?: string | null,
   fallbackUris?: Array<string | null | undefined>,
@@ -61,19 +126,25 @@ export function buildCoverCandidates(
   };
 
   for (const item of rawList) {
-    // Meting public pic endpoints (e.g. api.injahow.cn) frequently hit daily rate
-    // limits and return JSON instead of redirecting to the image. Automatically
-    // mirror across healthy Meting nodes so cached playlists keep their covers.
+    // Meting public pic endpoints may rate-limit or time out depending on time of day.
+    // On desktop Web, route Meting through the local direct proxy first (bypasses slow VPN hops
+    // and enforces fast timeout + image cache) and try every healthy mirror before repeating a host.
     const metingMatch = /^https?:\/\/(?:api\.injahow\.cn|api\.qijieya\.cn)\/meting\/(\?.*)$/i.exec(
       item,
     );
     if (metingMatch) {
       const query = metingMatch[1];
-      for (const mirror of METING_MIRRORS) {
-        const candidate = `${mirror}${query}`;
-        pushUnique(candidate);
-        if (Platform.OS === 'web') {
-          pushUnique(buildWebProxyUrl(candidate));
+      const mirrors = orderedMetingMirrors();
+      if (Platform.OS === 'web') {
+        for (const mirror of mirrors) {
+          pushUnique(buildWebProxyUrl(`${mirror}${query}`));
+        }
+        for (const mirror of mirrors) {
+          pushUnique(`${mirror}${query}`);
+        }
+      } else {
+        for (const mirror of mirrors) {
+          pushUnique(`${mirror}${query}`);
         }
       }
       continue;
@@ -102,11 +173,12 @@ export function buildCoverCandidates(
 
     if (Platform.OS === 'web') {
       pushUnique(item);
+      if (/^http:\/\//i.test(item)) {
+        pushUnique(item.replace(/^http:\/\//i, 'https://'));
+      }
       pushUnique(buildWebProxyUrl(item));
       if (/^http:\/\//i.test(item)) {
-        const httpsUrl = item.replace(/^http:\/\//i, 'https://');
-        pushUnique(httpsUrl);
-        pushUnique(buildWebProxyUrl(httpsUrl));
+        pushUnique(buildWebProxyUrl(item.replace(/^http:\/\//i, 'https://')));
       }
     } else if (/^http:\/\//i.test(item)) {
       // On native (especially iOS / LiveContainer ATS), always prefer HTTPS first.
@@ -117,5 +189,18 @@ export function buildCoverCandidates(
     }
   }
 
-  return expanded;
+  // Push any cooling-down hosts behind healthy candidates so one dead mirror
+  // never stalls an entire playlist grid.
+  const now = Date.now();
+  const healthyOut: string[] = [];
+  const coolingOut: string[] = [];
+  for (const candidate of expanded) {
+    if (isCoverHostCoolingDown(candidate, now)) {
+      coolingOut.push(candidate);
+    } else {
+      healthyOut.push(candidate);
+    }
+  }
+
+  return [...healthyOut, ...coolingOut];
 }

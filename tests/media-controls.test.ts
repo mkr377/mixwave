@@ -75,6 +75,12 @@ import {
   detectImageMimeFromBase64,
   resolveVerifiedMediaCover,
 } from '../src/services/mediaCoverResolver';
+import {
+  buildCoverCandidates,
+  markCoverHostFailed,
+  markCoverHostSuccess,
+  resetCoverHostHealth,
+} from '../src/utils/coverUrl';
 
 function makeTrack(overrides: Partial<UnifiedTrack['meta']> = {}): UnifiedTrack {
   return {
@@ -107,6 +113,7 @@ describe('media controls & dynamic island cover support', () => {
     usePlayerStore.getState().reset();
     useLibraryStore.setState({ favorites: [], playlists: [], recentTracks: [] });
     clearResolvedMediaCoverCache();
+    resetCoverHostHealth();
     mockUpdateNowPlaying.mockClear();
     mockClearNowPlaying.mockClear();
     mockPlayback.togglePlayPause.mockClear();
@@ -132,6 +139,19 @@ describe('media controls & dynamic island cover support', () => {
     );
     expect(normalizeMediaCoverUrl('https://example.com/no_pic.png')).toBe('');
     expect(normalizeMediaCoverUrl('file:///data/cover.jpg')).toBe('file:///data/cover.jpg');
+  });
+
+  it('demotes failed/timed-out cover hosts during cooldown and restores on success', () => {
+    const metingUrl = 'https://api.injahow.cn/meting/?server=netease&type=pic&id=777';
+    expect(buildCoverCandidates(metingUrl)[0]).toContain('api.qijieya.cn');
+
+    markCoverHostFailed('https://api.qijieya.cn/meting/?server=netease&type=pic&id=1');
+    const afterFail = buildCoverCandidates(metingUrl);
+    expect(afterFail[0]).toContain('api.injahow.cn');
+    expect(afterFail[afterFail.length - 1]).toContain('api.qijieya.cn');
+
+    markCoverHostSuccess('https://api.qijieya.cn/meting/?server=netease&type=pic&id=2');
+    expect(buildCoverCandidates(metingUrl)[0]).toContain('api.qijieya.cn');
   });
 
   it('validates image magic bytes and falls back past rate-limit JSON responses', async () => {

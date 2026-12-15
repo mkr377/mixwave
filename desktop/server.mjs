@@ -16,6 +16,49 @@ const DEFAULT_PORT = Number(process.env.MIXWAVE_PORT) || 37421;
 const MAX_PORT = 37521;
 const MAX_REDIRECTS = 5;
 
+const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 32, keepAliveMsecs: 15000 });
+const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 32, keepAliveMsecs: 15000 });
+
+const IMAGE_CACHE_MAX_ITEMS = 240;
+const IMAGE_CACHE_MAX_TOTAL_BYTES = 24 * 1024 * 1024;
+const IMAGE_CACHE_MAX_SINGLE_BYTES = 1024 * 1024;
+const imageCache = new Map();
+let imageCacheTotalBytes = 0;
+
+function getCachedImage(key) {
+  const hit = imageCache.get(key);
+  if (!hit) return null;
+  imageCache.delete(key);
+  imageCache.set(key, hit);
+  return hit;
+}
+
+function setCachedImage(key, contentType, buffer) {
+  if (!buffer || buffer.length === 0 || buffer.length > IMAGE_CACHE_MAX_SINGLE_BYTES) return;
+  const existing = imageCache.get(key);
+  if (existing) {
+    imageCacheTotalBytes -= existing.buffer.length;
+    imageCache.delete(key);
+  }
+  imageCache.set(key, { contentType, buffer });
+  imageCacheTotalBytes += buffer.length;
+  while (imageCache.size > IMAGE_CACHE_MAX_ITEMS || imageCacheTotalBytes > IMAGE_CACHE_MAX_TOTAL_BYTES) {
+    const oldestKey = imageCache.keys().next().value;
+    if (!oldestKey) break;
+    const oldest = imageCache.get(oldestKey);
+    imageCache.delete(oldestKey);
+    if (oldest) imageCacheTotalBytes -= oldest.buffer.length;
+  }
+}
+
+function isImageProxyRequest(targetUrl, incomingHeaders) {
+  const accept = String(incomingHeaders?.accept || '').toLowerCase();
+  if (accept.includes('image/')) return true;
+  if (/[?&]type=pic(?:&|$)/i.test(targetUrl)) return true;
+  if (/\/albumcover\/|\.(?:jpe?g|png|webp|gif)(?:\?|$)/i.test(targetUrl)) return true;
+  return false;
+}
+
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
   '.htm': 'text/html; charset=utf-8',
@@ -140,7 +183,17 @@ function readRequestBody(req) {
   });
 }
 
-function proxyForward(res, targetUrl, method, headers, bodyBuffer, redirectsLeft, isHead) {
+function proxyForward(
+  res,
+  targetUrl,
+  method,
+  headers,
+  bodyBuffer,
+  redirectsLeft,
+  isHead,
+  options = {},
+) {
+  const { isImage = false, cacheKey = null, hasRange = false } = options;
   let target;
   try {
     target = new URL(targetUrl);
@@ -160,7 +213,11 @@ function proxyForward(res, targetUrl, method, headers, bodyBuffer, redirectsLeft
     outHeaders['Content-Length'] = String(bodyBuffer.length);
   }
 
-  const transport = target.protocol === 'https:' ? https : http;
+  const isHttps = target.protocol === 'https:';
+  const transport = isHttps ? https : http;
+  const timeoutMs = isImage ? 4500 : hasRange ? 15000 : 10000;
+  let settled = false;
+
   const proxyReq = transport.request(
     {
       protocol: target.protocol,
@@ -169,6 +226,7 @@ function proxyForward(res, targetUrl, method, headers, bodyBuffer, redirectsLeft
       path: `${target.pathname}${target.search}`,
       method,
       headers: outHeaders,
+      agent: isHttps ? httpsAgent : httpAgent,
     },
     (proxyRes) => {
       const status = proxyRes.statusCode || 502;
@@ -178,6 +236,7 @@ function proxyForward(res, targetUrl, method, headers, bodyBuffer, redirectsLeft
         redirectsLeft > 0 &&
         [301, 302, 303, 307, 308].includes(status)
       ) {
+        settled = true;
         proxyRes.resume();
         const nextUrl = new URL(location, targetUrl).href;
         const nextMethod = status === 303 ? 'GET' : method;
@@ -187,7 +246,22 @@ function proxyForward(res, targetUrl, method, headers, bodyBuffer, redirectsLeft
           delete nextHeaders['Content-Type'];
           delete nextHeaders['content-type'];
         }
-        proxyForward(res, nextUrl, nextMethod, nextHeaders, nextBody, redirectsLeft - 1, isHead);
+        proxyForward(res, nextUrl, nextMethod, nextHeaders, nextBody, redirectsLeft - 1, isHead, options);
+        return;
+      }
+
+      const ct = String(proxyRes.headers['content-type'] || '').toLowerCase();
+      if (
+        isImage &&
+        status >= 200 &&
+        status < 300 &&
+        ct &&
+        !ct.includes('image/') &&
+        !ct.includes('octet-stream')
+      ) {
+        settled = true;
+        proxyRes.resume();
+        sendJson(res, 502, { ok: false, error: `Upstream returned non-image content-type: ${ct}` });
         return;
       }
 
@@ -205,12 +279,49 @@ function proxyForward(res, targetUrl, method, headers, bodyBuffer, redirectsLeft
         }
         responseHeaders[key] = value;
       }
+
+      const shouldCacheImage =
+        isImage &&
+        !isHead &&
+        method === 'GET' &&
+        status === 200 &&
+        cacheKey &&
+        (ct.includes('image/') || ct.includes('octet-stream'));
+
+      if (isImage && status === 200) {
+        responseHeaders['Cache-Control'] = 'public, max-age=86400';
+      }
+
+      settled = true;
       res.writeHead(status, responseHeaders);
       if (isHead) {
         proxyRes.resume();
         res.end();
         return;
       }
+
+      if (shouldCacheImage) {
+        const chunks = [];
+        let total = 0;
+        let overflow = false;
+        proxyRes.on('data', (chunk) => {
+          if (!overflow) {
+            total += chunk.length;
+            if (total <= IMAGE_CACHE_MAX_SINGLE_BYTES) {
+              chunks.push(chunk);
+            } else {
+              overflow = true;
+              chunks.length = 0;
+            }
+          }
+        });
+        proxyRes.on('end', () => {
+          if (!overflow && chunks.length > 0) {
+            setCachedImage(cacheKey, responseHeaders['content-type'] || 'image/jpeg', Buffer.concat(chunks));
+          }
+        });
+      }
+
       proxyRes.pipe(res);
       proxyRes.on('error', () => {
         if (!res.writableEnded) res.end();
@@ -221,7 +332,20 @@ function proxyForward(res, targetUrl, method, headers, bodyBuffer, redirectsLeft
     },
   );
 
+  proxyReq.setTimeout(timeoutMs, () => {
+    if (settled) return;
+    settled = true;
+    proxyReq.destroy();
+    if (!res.headersSent) {
+      sendJson(res, 504, { ok: false, error: `Proxy upstream timed out after ${timeoutMs}ms` });
+    } else if (!res.writableEnded) {
+      res.end();
+    }
+  });
+
   proxyReq.on('error', (err) => {
+    if (settled) return;
+    settled = true;
     if (!res.headersSent) {
       sendJson(res, 502, { ok: false, error: `Proxy request failed: ${err.message}` });
     } else if (!res.writableEnded) {
@@ -260,6 +384,23 @@ async function handleProxy(req, res, requestUrl) {
   }
 
   const method = (req.method || 'GET').toUpperCase();
+  const isImage = (method === 'GET' || method === 'HEAD') && isImageProxyRequest(targetUrl, req.headers);
+  const cacheKey = isImage ? targetUrl : null;
+  if (cacheKey && method === 'GET') {
+    const cached = getCachedImage(cacheKey);
+    if (cached) {
+      res.writeHead(200, {
+        ...CORS_HEADERS,
+        'Content-Type': cached.contentType,
+        'Content-Length': cached.buffer.length,
+        'Cache-Control': 'public, max-age=86400',
+        'X-MixWave-Cache': 'HIT',
+      });
+      res.end(cached.buffer);
+      return;
+    }
+  }
+
   const headers = buildProxyHeaders(req, requestUrl);
   let bodyBuffer;
   try {
@@ -268,7 +409,11 @@ async function handleProxy(req, res, requestUrl) {
     sendJson(res, 400, { ok: false, error: 'Failed to read request body' });
     return;
   }
-  proxyForward(res, targetUrl, method, headers, bodyBuffer, MAX_REDIRECTS, method === 'HEAD');
+  proxyForward(res, targetUrl, method, headers, bodyBuffer, MAX_REDIRECTS, method === 'HEAD', {
+    isImage,
+    cacheKey,
+    hasRange: Boolean(req.headers.range),
+  });
 }
 
 function serveStatic(req, res, requestUrl) {

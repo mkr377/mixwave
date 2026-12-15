@@ -1,7 +1,6 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Image,
-  Platform,
   StyleSheet,
   View,
   type ImageStyle,
@@ -10,9 +9,16 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../theme';
-import { buildCoverCandidates, normalizeCoverUri } from '../utils/coverUrl';
+import {
+  buildCoverCandidates,
+  markCoverHostFailed,
+  markCoverHostSuccess,
+  normalizeCoverUri,
+} from '../utils/coverUrl';
 
 export { buildCoverCandidates, normalizeCoverUri };
+
+const COVER_LOAD_TIMEOUT_MS = 3500;
 
 export interface CoverImageProps {
   uri?: string | null;
@@ -26,8 +32,8 @@ export interface CoverImageProps {
 }
 
 /**
- * Resilient album/playlist cover image with automatic Web proxy fallback and
- * multi-candidate URI recovery.
+ * Resilient album/playlist cover image with automatic Web proxy fallback,
+ * fast timeout failover, and failed-host cooldown memory.
  */
 export const CoverImage = React.memo(function CoverImage({
   uri,
@@ -49,18 +55,41 @@ export const CoverImage = React.memo(function CoverImage({
   );
   const candidatesKey = candidates.join('|');
   const [index, setIndex] = useState(0);
+  const loadedUriRef = useRef<string | null>(null);
 
   useEffect(() => {
+    loadedUriRef.current = null;
     setIndex(0);
   }, [candidatesKey]);
 
   const activeUri = candidates[index];
 
+  useEffect(() => {
+    if (!activeUri) return;
+    if (activeUri.startsWith('data:') || activeUri.startsWith('file:')) return;
+    if (index + 1 >= candidates.length) return;
+
+    const timer = setTimeout(() => {
+      if (loadedUriRef.current === activeUri) return;
+      markCoverHostFailed(activeUri);
+      setIndex((prev) => (prev === index ? prev + 1 : prev));
+    }, COVER_LOAD_TIMEOUT_MS);
+
+    return () => clearTimeout(timer);
+  }, [activeUri, candidates.length, index]);
+
   if (activeUri) {
     return (
       <Image
         source={{ uri: activeUri }}
-        onError={() => setIndex((prev) => prev + 1)}
+        onLoad={() => {
+          loadedUriRef.current = activeUri;
+          markCoverHostSuccess(activeUri);
+        }}
+        onError={() => {
+          markCoverHostFailed(activeUri);
+          setIndex((prev) => (prev === index ? prev + 1 : prev));
+        }}
         style={style}
       />
     );
