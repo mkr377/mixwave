@@ -2,25 +2,25 @@ import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from '
 import {
   Animated,
   Easing,
+  FlatList,
   Modal,
   PanResponder,
   Platform,
   Pressable,
-  ScrollView,
   StyleSheet,
   Text,
   View,
+  type ListRenderItemInfo,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import type { UnifiedTrack } from '../core/models';
 import { useTheme } from '../theme';
 import { radii, spacing, typeScale } from '../theme/tokens';
-import { CoverImage } from './CoverImage';
 
-const DEFAULT_ROW_HEIGHT = 64;
+const ROW_HEIGHT = 58;
 const USE_NATIVE_DRIVER = Platform.OS !== 'web';
-const LONG_PRESS_ACTIVATE_MS = Platform.OS === 'web' ? 0 : 150;
+const LONG_PRESS_ACTIVATE_MS = Platform.OS === 'web' ? 0 : 120;
 
 export interface ReorderTracksModalProps {
   visible: boolean;
@@ -35,7 +35,6 @@ interface DraggableRowProps {
   index: number;
   isActive: boolean;
   translateY: Animated.Value;
-  onRowLayout: (index: number, height: number) => void;
   onPrepareGrab: (index: number) => void;
   onCancelGrab: () => void;
   onDragMove: (dy: number) => void;
@@ -48,7 +47,6 @@ const DraggableRow = React.memo(function DraggableRow({
   index,
   isActive,
   translateY,
-  onRowLayout,
   onPrepareGrab,
   onCancelGrab,
   onDragMove,
@@ -85,7 +83,6 @@ const DraggableRow = React.memo(function DraggableRow({
         },
         onPanResponderMove: (_evt, gestureState) => {
           if (!stateRef.current.isActive) {
-            // If finger moves significantly before long-press activates, cancel grab so scrolling stays smooth.
             if (Math.abs(gestureState.dy) > 8 || Math.abs(gestureState.dx) > 8) {
               stateRef.current.onCancelGrab();
             }
@@ -111,29 +108,19 @@ const DraggableRow = React.memo(function DraggableRow({
     [],
   );
 
-  const secondary = [track.meta.artists.join(' / '), track.meta.album]
-    .filter(Boolean)
-    .join(' · ');
+  const artistText = track.meta.artists.join(' / ') || '未知歌手';
 
   return (
     <Animated.View
-      onLayout={(e) => onRowLayout(index, e.nativeEvent.layout.height)}
       style={[
         styles.row,
         {
           borderBottomColor: colors.separator,
           backgroundColor: isActive ? colors.bgElevated : colors.bgCell,
+          borderColor: isActive ? colors.accentFill : 'transparent',
           transform: [{ translateY }],
         },
-        isActive
-          ? [
-              styles.rowActive,
-              {
-                shadowColor: colors.shadow,
-                borderColor: colors.accentFill,
-              },
-            ]
-          : null,
+        isActive ? styles.rowActive : null,
       ]}
     >
       <View style={styles.indexBadge}>
@@ -141,14 +128,6 @@ const DraggableRow = React.memo(function DraggableRow({
           {index + 1}
         </Text>
       </View>
-
-      <CoverImage
-        uri={track.meta.coverUrl}
-        style={styles.cover}
-        fallbackIcon="musical-note"
-        fallbackIconSize={18}
-        fallbackIconColor={colors.label2}
-      />
 
       <View style={styles.info}>
         <Text
@@ -159,7 +138,7 @@ const DraggableRow = React.memo(function DraggableRow({
           {track.meta.title}
         </Text>
         <Text allowFontScaling numberOfLines={1} style={[styles.subtitle, { color: colors.label2 }]}>
-          {secondary || '未知歌手'}
+          {artistText}
         </Text>
       </View>
 
@@ -206,9 +185,9 @@ const DraggableRow = React.memo(function DraggableRow({
 });
 
 /**
- * Dedicated full-screen modal for smooth drag-to-reorder on Android Fabric,
- * iOS, and Desktop Web. Isolates scrolling from the heavy LibraryScreen and
- * locks ScrollView cleanly via React prop once a row is grabbed.
+ * High-performance virtualized (FlatList) full-screen reorder modal.
+ * Only renders ~14 visible rows regardless of playlist size, animates
+ * neighboring visible rows smoothly with native driver, and avoids drop flash.
  */
 export function ReorderTracksModal({
   visible,
@@ -222,15 +201,20 @@ export function ReorderTracksModal({
   const [draggingIndex, setDraggingIndex] = useState<number | null>(null);
   const dragTranslateY = useRef(new Animated.Value(0)).current;
 
-  const shiftAnimsRef = useRef<Animated.Value[]>([]);
-  const shiftTargetsRef = useRef<number[]>([]);
-  while (shiftAnimsRef.current.length < tracks.length) {
-    shiftAnimsRef.current.push(new Animated.Value(0));
-    shiftTargetsRef.current.push(0);
-  }
+  const shiftMapRef = useRef<Map<number, Animated.Value>>(new Map());
+  const shiftTargetRef = useRef<Map<number, number>>(new Map());
+
+  const getShiftAnim = useCallback((idx: number): Animated.Value => {
+    let anim = shiftMapRef.current.get(idx);
+    if (!anim) {
+      anim = new Animated.Value(0);
+      shiftMapRef.current.set(idx, anim);
+      shiftTargetRef.current.set(idx, 0);
+    }
+    return anim;
+  }, []);
 
   const grabTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const rowHeightsRef = useRef<number[]>([]);
   const draggingIndexRef = useRef<number | null>(null);
   const targetIndexRef = useRef<number | null>(null);
   const awaitingReorderCommitRef = useRef(false);
@@ -247,12 +231,13 @@ export function ReorderTracksModal({
   }, []);
 
   const resetAllShifts = useCallback(() => {
-    const len = shiftAnimsRef.current.length;
-    for (let i = 0; i < len; i += 1) {
-      shiftAnimsRef.current[i].stopAnimation();
-      shiftAnimsRef.current[i].setValue(0);
-      shiftTargetsRef.current[i] = 0;
-    }
+    shiftMapRef.current.forEach((anim, idx) => {
+      if (shiftTargetRef.current.get(idx) !== 0) {
+        anim.stopAnimation();
+        anim.setValue(0);
+        shiftTargetRef.current.set(idx, 0);
+      }
+    });
   }, []);
 
   useLayoutEffect(() => {
@@ -264,35 +249,32 @@ export function ReorderTracksModal({
     setDraggingIndex(null);
   }, [tracks, dragTranslateY, resetAllShifts]);
 
-  const getAvgRowHeight = useCallback((): number => {
-    const valid = rowHeightsRef.current.filter((h) => Number.isFinite(h) && h > 20);
-    if (valid.length === 0) return DEFAULT_ROW_HEIGHT;
-    return valid.reduce((a, b) => a + b, 0) / valid.length;
-  }, []);
-
   const animateNeighbors = useCallback(
-    (startIdx: number, nextTarget: number, rowH: number) => {
-      const len = tracksLenRef.current;
-      for (let i = 0; i < len; i += 1) {
+    (startIdx: number, nextTarget: number) => {
+      // Only touch nearby rows around the active drag window for constant-time O(1) updates.
+      const minIdx = Math.max(0, Math.min(startIdx, nextTarget) - 18);
+      const maxIdx = Math.min(tracksLenRef.current - 1, Math.max(startIdx, nextTarget) + 18);
+      for (let i = minIdx; i <= maxIdx; i += 1) {
         if (i === startIdx) continue;
         let desired = 0;
         if (nextTarget > startIdx && i > startIdx && i <= nextTarget) {
-          desired = -rowH;
+          desired = -ROW_HEIGHT;
         } else if (nextTarget < startIdx && i >= nextTarget && i < startIdx) {
-          desired = rowH;
+          desired = ROW_HEIGHT;
         }
-        if (shiftTargetsRef.current[i] !== desired) {
-          shiftTargetsRef.current[i] = desired;
-          Animated.timing(shiftAnimsRef.current[i], {
+        const prev = shiftTargetRef.current.get(i) ?? 0;
+        if (prev !== desired) {
+          shiftTargetRef.current.set(i, desired);
+          Animated.timing(getShiftAnim(i), {
             toValue: desired,
-            duration: 140,
+            duration: 120,
             easing: Easing.out(Easing.cubic),
             useNativeDriver: USE_NATIVE_DRIVER,
           }).start();
         }
       }
     },
-    [],
+    [getShiftAnim],
   );
 
   const activateGrab = useCallback(
@@ -325,24 +307,19 @@ export function ReorderTracksModal({
     clearGrabTimer();
   }, [clearGrabTimer]);
 
-  const handleRowLayout = useCallback((idx: number, height: number) => {
-    rowHeightsRef.current[idx] = height;
-  }, []);
-
   const handleDragMove = useCallback(
     (dy: number) => {
       const startIdx = draggingIndexRef.current;
       if (startIdx === null) return;
       dragTranslateY.setValue(dy);
-      const rowH = getAvgRowHeight();
-      const deltaRows = Math.round(dy / rowH);
+      const deltaRows = Math.round(dy / ROW_HEIGHT);
       const nextIdx = Math.max(0, Math.min(tracksLenRef.current - 1, startIdx + deltaRows));
       if (nextIdx !== targetIndexRef.current) {
         targetIndexRef.current = nextIdx;
-        animateNeighbors(startIdx, nextIdx, rowH);
+        animateNeighbors(startIdx, nextIdx);
       }
     },
-    [animateNeighbors, dragTranslateY, getAvgRowHeight],
+    [animateNeighbors, dragTranslateY],
   );
 
   const handleDragEnd = useCallback(() => {
@@ -353,8 +330,7 @@ export function ReorderTracksModal({
     targetIndexRef.current = null;
 
     if (from !== null && to !== null && from !== to) {
-      const rowH = getAvgRowHeight();
-      const targetOffset = (to - from) * rowH;
+      const targetOffset = (to - from) * ROW_HEIGHT;
       dragTranslateY.stopAnimation();
       dragTranslateY.setValue(targetOffset);
       awaitingReorderCommitRef.current = true;
@@ -364,19 +340,59 @@ export function ReorderTracksModal({
 
     Animated.timing(dragTranslateY, {
       toValue: 0,
-      duration: 120,
+      duration: 110,
       easing: Easing.out(Easing.cubic),
       useNativeDriver: USE_NATIVE_DRIVER,
     }).start(() => {
       resetAllShifts();
       setDraggingIndex(null);
     });
-  }, [clearGrabTimer, dragTranslateY, getAvgRowHeight, resetAllShifts]);
+  }, [clearGrabTimer, dragTranslateY, resetAllShifts]);
 
   const handlePinToTop = useCallback((idx: number) => {
     if (idx <= 0) return;
     onReorderRef.current(idx, 0);
   }, []);
+
+  const getItemLayout = useCallback(
+    (_data: ArrayLike<UnifiedTrack> | null | undefined, index: number) => ({
+      length: ROW_HEIGHT,
+      offset: ROW_HEIGHT * index,
+      index,
+    }),
+    [],
+  );
+
+  const keyExtractor = useCallback((item: UnifiedTrack) => item.canonicalKey, []);
+
+  const renderItem = useCallback(
+    ({ item, index }: ListRenderItemInfo<UnifiedTrack>) => {
+      const isActive = draggingIndex === index;
+      return (
+        <DraggableRow
+          track={item}
+          index={index}
+          isActive={isActive}
+          translateY={isActive ? dragTranslateY : getShiftAnim(index)}
+          onPrepareGrab={handlePrepareGrab}
+          onCancelGrab={handleCancelGrab}
+          onDragMove={handleDragMove}
+          onDragEnd={handleDragEnd}
+          onPinToTop={handlePinToTop}
+        />
+      );
+    },
+    [
+      dragTranslateY,
+      draggingIndex,
+      getShiftAnim,
+      handleCancelGrab,
+      handleDragEnd,
+      handleDragMove,
+      handlePinToTop,
+      handlePrepareGrab,
+    ],
+  );
 
   const topPad = Math.max(insets.top, Platform.OS === 'ios' ? 54 : 16);
 
@@ -400,12 +416,12 @@ export function ReorderTracksModal({
         <View style={[styles.topBar, { borderBottomColor: colors.separator }]}>
           <View style={styles.topBarLeft}>
             <Text allowFontScaling numberOfLines={1} style={[styles.topTitle, { color: colors.label }]}>
-              排序 · {title}
+              排序 · {title}（{tracks.length} 首）
             </Text>
             <Text allowFontScaling style={[styles.topSub, { color: colors.label2 }]}>
               {Platform.OS === 'web'
                 ? '按住三横杠上下拖动，点箭头一键置顶'
-                : '按住三横杠微停片刻浮起后上下拖动，点箭头一键置顶'}
+                : '按住三横杠微停片刻变红框后上下拖动，点箭头一键置顶'}
             </Text>
           </View>
           <Pressable
@@ -425,37 +441,20 @@ export function ReorderTracksModal({
           </Pressable>
         </View>
 
-        <ScrollView
+        <FlatList
+          data={tracks}
+          extraData={draggingIndex}
+          keyExtractor={keyExtractor}
+          renderItem={renderItem}
+          getItemLayout={getItemLayout}
           scrollEnabled={draggingIndex === null}
+          initialNumToRender={16}
+          maxToRenderPerBatch={12}
+          windowSize={5}
+          removeClippedSubviews={false}
           showsVerticalScrollIndicator
-          contentContainerStyle={styles.scrollContent}
-        >
-          <View
-            style={[
-              styles.listCard,
-              { backgroundColor: colors.bgCell, borderColor: colors.separator },
-            ]}
-          >
-            {tracks.map((track, idx) => {
-              const isActive = draggingIndex === idx;
-              return (
-                <DraggableRow
-                  key={track.canonicalKey}
-                  track={track}
-                  index={idx}
-                  isActive={isActive}
-                  translateY={isActive ? dragTranslateY : shiftAnimsRef.current[idx]}
-                  onRowLayout={handleRowLayout}
-                  onPrepareGrab={handlePrepareGrab}
-                  onCancelGrab={handleCancelGrab}
-                  onDragMove={handleDragMove}
-                  onDragEnd={handleDragEnd}
-                  onPinToTop={handlePinToTop}
-                />
-              );
-            })}
-          </View>
-        </ScrollView>
+          contentContainerStyle={styles.listContent}
+        />
       </View>
     </Modal>
   );
@@ -493,49 +492,32 @@ const styles = StyleSheet.create({
     ...typeScale.subhead,
     fontWeight: '600',
   },
-  scrollContent: {
-    padding: spacing.lg,
+  listContent: {
+    paddingVertical: spacing.sm,
     paddingBottom: spacing.xxxl,
   },
-  listCard: {
-    borderRadius: radii.md,
-    borderWidth: StyleSheet.hairlineWidth,
-    overflow: 'visible',
-  },
   row: {
-    position: 'relative',
     flexDirection: 'row',
     alignItems: 'center',
-    paddingLeft: spacing.sm,
+    height: ROW_HEIGHT,
+    paddingLeft: spacing.md,
     paddingRight: spacing.xs,
-    paddingVertical: spacing.sm,
-    minHeight: DEFAULT_ROW_HEIGHT,
     borderBottomWidth: StyleSheet.hairlineWidth,
-    zIndex: 1,
+    borderWidth: 1,
   },
   rowActive: {
-    zIndex: 100,
-    elevation: 6,
     borderRadius: radii.sm,
     borderWidth: 1.5,
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.18,
-    shadowRadius: 8,
   },
   indexBadge: {
-    width: 26,
+    width: 30,
     alignItems: 'center',
     justifyContent: 'center',
+    marginRight: spacing.xs,
   },
   indexText: {
     ...typeScale.caption1,
     fontVariant: ['tabular-nums'],
-  },
-  cover: {
-    width: 42,
-    height: 42,
-    borderRadius: radii.sm,
-    marginRight: spacing.md,
   },
   info: {
     flex: 1,
