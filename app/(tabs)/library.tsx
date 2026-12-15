@@ -11,7 +11,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { useLocalSearchParams } from 'expo-router';
 import type { SourceBinding, UnifiedTrack } from '../../src/core/models';
@@ -27,7 +27,7 @@ import {
   useScrollLocateVisibility,
 } from '../../src/components';
 import { useResponsive, useTheme } from '../../src/theme';
-import { radii, spacing, typeScale, touchTarget } from '../../src/theme/tokens';
+import { computeTabBarMetrics, radii, spacing, typeScale, touchTarget } from '../../src/theme/tokens';
 import { useLibraryStore } from '../../src/store/libraryStore';
 import { useDownloadStore } from '../../src/store/downloadStore';
 import { usePlayerStore } from '../../src/store/playerStore';
@@ -96,6 +96,8 @@ export default function LibraryScreen(): React.ReactElement {
     ts?: string;
   }>();
   const { colors } = useTheme();
+  const insets = useSafeAreaInsets();
+  const { miniPlayerBottom } = computeTabBarMetrics(insets.bottom);
   const { isDesktop, contentWidth, contentPadding } = useResponsive();
   const innerDesktopWidth = Math.min(1160, Math.max(480, contentWidth - contentPadding * 2));
   const favorites = useLibraryStore((s) => s.favorites);
@@ -1869,7 +1871,7 @@ export default function LibraryScreen(): React.ReactElement {
       <LocatePlayingButton
         visible={Boolean(currentTrackLocation) && locateVisible}
         onPress={handleLocateCurrentTrack}
-        bottomOffset={isDesktop ? 28 : 148}
+        bottomOffset={isDesktop ? 28 : miniPlayerBottom + 92}
         rightOffset={isDesktop ? 28 : 18}
       />
 

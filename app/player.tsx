@@ -9,6 +9,7 @@ import {
   ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   View,
   useWindowDimensions,
 } from 'react-native';
@@ -27,6 +28,7 @@ import { radii, spacing, typeScale, touchTarget } from '../src/theme/tokens';
 import { usePlayerStore } from '../src/store/playerStore';
 import { useLibraryStore } from '../src/store/libraryStore';
 import { useDownloadStore } from '../src/store/downloadStore';
+import { useSyncStore } from '../src/store/syncStore';
 import {
   getPlayerEngine,
   playNext,
@@ -38,6 +40,7 @@ import {
 } from '../src/services/playbackService';
 import { getLyricsForTrack } from '../src/services/musicService';
 import { getDownloadManager } from '../src/services/downloadService';
+import { enrichMissingTrackCovers } from '../src/services/coverEnrichService';
 import { formatDuration } from '../src/utils/format';
 
 export default function PlayerScreen(): React.ReactElement {
@@ -76,13 +79,20 @@ export default function PlayerScreen(): React.ReactElement {
   const setShowQueue = usePlayerStore((s) => s.setShowQueue);
 
   const favorites = useLibraryStore((s) => s.favorites);
+  const playlists = useLibraryStore((s) => s.playlists);
+  const recentTracks = useLibraryStore((s) => s.recentTracks);
   const toggleFavorite = useLibraryStore((s) => s.toggleFavorite);
+  const createPlaylist = useLibraryStore((s) => s.createPlaylist);
+  const addTrackToPlaylist = useLibraryStore((s) => s.addTrackToPlaylist);
   const downloadRecords = useDownloadStore((s) => s.records);
 
   const [lyrics, setLyrics] = useState<LrcLine[]>([]);
   const [lyricsLoading, setLyricsLoading] = useState(false);
   const [barWidth, setBarWidth] = useState(1);
   const [draggingMs, setDraggingMs] = useState<number | null>(null);
+  const [showPlaylistPicker, setShowPlaylistPicker] = useState(false);
+  const [newPlaylistName, setNewPlaylistName] = useState('');
+  const [playlistFeedback, setPlaylistFeedback] = useState<string | null>(null);
   const barWidthRef = useRef(1);
   const durationRef = useRef(0);
   const dragStartMsRef = useRef(0);
@@ -168,6 +178,42 @@ export default function PlayerScreen(): React.ReactElement {
     });
   }, [currentLineIndex, isDesktop]);
 
+  const downloadRecord = useMemo(
+    () => (track ? downloadRecords.find((r) => r.canonicalKey === track.canonicalKey) : undefined),
+    [downloadRecords, track],
+  );
+
+  const libraryCoverUrl = useMemo(() => {
+    if (!track) return undefined;
+    const key = track.canonicalKey;
+    const fav = favorites.find((t) => t.canonicalKey === key && t.meta.coverUrl);
+    if (fav?.meta.coverUrl) return fav.meta.coverUrl;
+    const rec = recentTracks.find((t) => t.canonicalKey === key && t.meta.coverUrl);
+    if (rec?.meta.coverUrl) return rec.meta.coverUrl;
+    for (const pl of playlists) {
+      const hit = pl.tracks.find((t) => t.canonicalKey === key && t.meta.coverUrl);
+      if (hit?.meta.coverUrl) return hit.meta.coverUrl;
+    }
+    return undefined;
+  }, [favorites, playlists, recentTracks, track]);
+
+  const effectiveCoverUrl =
+    track?.meta.coverUrl ??
+    libraryCoverUrl ??
+    downloadRecord?.coverUri ??
+    downloadRecord?.coverUrl;
+
+  const fallbackCoverUris = useMemo(
+    () => [libraryCoverUrl, downloadRecord?.coverUri, downloadRecord?.coverUrl],
+    [downloadRecord?.coverUri, downloadRecord?.coverUrl, libraryCoverUrl],
+  );
+
+  useEffect(() => {
+    if (track && !effectiveCoverUrl) {
+      void enrichMissingTrackCovers([track], 1);
+    }
+  }, [effectiveCoverUrl, track]);
+
   if (!track) {
     return (
       <View
@@ -200,9 +246,6 @@ export default function PlayerScreen(): React.ReactElement {
   }
 
   const isFavorite = favorites.some((t) => t.canonicalKey === track.canonicalKey);
-  const downloadRecord = downloadRecords.find(
-    (r) => r.canonicalKey === track.canonicalKey,
-  );
   const displayedPositionMs = draggingMs ?? positionMs;
   const progress = durationMs > 0 ? Math.max(0, Math.min(1, displayedPositionMs / durationMs)) : 0;
   const isDragging = draggingMs !== null;
@@ -212,6 +255,25 @@ export default function PlayerScreen(): React.ReactElement {
     Math.min(barWidth - thumbSize, progress * barWidth - thumbSize / 2),
   );
   const downloadStatus = downloadRecord?.status;
+
+  const handleAddToPlaylist = (playlistId: string, playlistName: string) => {
+    if (!track) return;
+    addTrackToPlaylist(playlistId, track);
+    useSyncStore.getState().markDirty(`playlist:${playlistId}:${Date.now()}`);
+    setPlaylistFeedback(`已添加到「${playlistName}」`);
+  };
+
+  const handleCreateAndAddPlaylist = () => {
+    if (!track) return;
+    const trimmed = newPlaylistName.trim();
+    if (!trimmed) return;
+    const created = createPlaylist(trimmed);
+    addTrackToPlaylist(created.id, track);
+    useSyncStore.getState().markDirty(`playlist:${created.id}:${Date.now()}`);
+    setNewPlaylistName('');
+    setPlaylistFeedback(`已新建并添加到「${created.name}」`);
+  };
+
   const downloadIcon =
     downloadStatus === 'completed'
       ? 'checkmark-circle'
@@ -239,7 +301,8 @@ export default function PlayerScreen(): React.ReactElement {
         ]}
       >
         <CoverImage
-          uri={track.meta.coverUrl}
+          uri={effectiveCoverUrl}
+          fallbackUris={fallbackCoverUris}
           style={[styles.cover, { width: coverSize, height: coverSize }]}
           fallbackStyle={styles.coverFallback}
           fallbackIcon="musical-notes"
@@ -438,13 +501,16 @@ export default function PlayerScreen(): React.ReactElement {
         </Pressable>
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="播放队列"
-          onPress={() => setShowQueue(true)}
+          accessibilityLabel="添加到歌单"
+          onPress={() => {
+            setPlaylistFeedback(null);
+            setShowPlaylistPicker(true);
+          }}
           style={styles.actionButton}
         >
-          <Ionicons name="list-outline" size={24} color={colors.label} />
+          <Ionicons name="add-circle-outline" size={24} color={colors.label} />
           <Text allowFontScaling style={[styles.actionLabel, { color: colors.label2 }]}>
-            队列 {queue.length}
+            添加
           </Text>
         </Pressable>
       </View>
@@ -515,9 +581,9 @@ export default function PlayerScreen(): React.ReactElement {
 
   return (
     <View style={[styles.root, { backgroundColor: colors.bgGrouped }]}>
-      {track.meta.coverUrl ? (
+      {effectiveCoverUrl ? (
         <Image
-          source={{ uri: track.meta.coverUrl }}
+          source={{ uri: effectiveCoverUrl }}
           style={StyleSheet.absoluteFillObject}
           blurRadius={45}
         />
@@ -675,6 +741,153 @@ export default function PlayerScreen(): React.ReactElement {
                   </View>
                 );
               })}
+            </ScrollView>
+          </GlassSurface>
+        </View>
+      </Modal>
+
+      <Modal
+        visible={showPlaylistPicker}
+        transparent
+        animationType={isDesktop ? 'fade' : 'slide'}
+        onRequestClose={() => setShowPlaylistPicker(false)}
+      >
+        <View style={[styles.queueRoot, isDesktop && styles.queueRootDesktop]}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="关闭添加到歌单"
+            style={[styles.queueBackdrop, { backgroundColor: colors.scrim }]}
+            onPress={() => setShowPlaylistPicker(false)}
+          />
+          <GlassSurface
+            style={[styles.queueSheet, isDesktop && styles.queueSheetDesktop]}
+            borderRadius={radii.lg}
+            intensity={70}
+          >
+            <View style={[styles.queueHandle, { backgroundColor: colors.separator }]} />
+            <View style={styles.queueHeader}>
+              <Text allowFontScaling style={[styles.queueTitle, { color: colors.label }]}>
+                添加到歌单
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="关闭"
+                onPress={() => setShowPlaylistPicker(false)}
+                style={styles.headerButton}
+              >
+                <Ionicons name="close" size={22} color={colors.label2} />
+              </Pressable>
+            </View>
+
+            <View style={styles.playlistCreateRow}>
+              <TextInput
+                value={newPlaylistName}
+                onChangeText={setNewPlaylistName}
+                placeholder="输入新歌单名称..."
+                placeholderTextColor={colors.label3}
+                returnKeyType="done"
+                onSubmitEditing={handleCreateAndAddPlaylist}
+                style={[
+                  styles.playlistInput,
+                  {
+                    color: colors.label,
+                    backgroundColor: colors.fillSecondary,
+                    borderColor: colors.separator,
+                  },
+                ]}
+              />
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="新建歌单并添加"
+                onPress={handleCreateAndAddPlaylist}
+                disabled={!newPlaylistName.trim()}
+                style={[
+                  styles.playlistCreateBtn,
+                  {
+                    backgroundColor: newPlaylistName.trim()
+                      ? colors.accentFill
+                      : colors.fillSecondary,
+                  },
+                ]}
+              >
+                <Text
+                  allowFontScaling
+                  style={[
+                    styles.playlistCreateBtnText,
+                    {
+                      color: newPlaylistName.trim() ? colors.onAccent : colors.label3,
+                    },
+                  ]}
+                >
+                  新建并添加
+                </Text>
+              </Pressable>
+            </View>
+
+            {playlistFeedback ? (
+              <Text
+                allowFontScaling
+                style={[styles.playlistFeedbackText, { color: colors.accentText }]}
+              >
+                {playlistFeedback}
+              </Text>
+            ) : null}
+
+            <ScrollView
+              style={styles.queueList}
+              contentContainerStyle={styles.queueListContent}
+              showsVerticalScrollIndicator={false}
+            >
+              {playlists.length === 0 ? (
+                <Text
+                  allowFontScaling
+                  style={[styles.playlistEmptyText, { color: colors.label2 }]}
+                >
+                  暂无歌单，可在上方直接新建并添加
+                </Text>
+              ) : (
+                playlists.map((pl) => {
+                  const alreadyIn = pl.tracks.some((t) => t.canonicalKey === track.canonicalKey);
+                  return (
+                    <Pressable
+                      key={pl.id}
+                      accessibilityRole="button"
+                      onPress={() => handleAddToPlaylist(pl.id, pl.name)}
+                      style={[
+                        styles.queueRow,
+                        { borderBottomColor: colors.separator },
+                      ]}
+                    >
+                      <View style={styles.queueRowMain}>
+                        <Ionicons
+                          name={alreadyIn ? 'checkmark-circle' : 'albums-outline'}
+                          size={20}
+                          color={alreadyIn ? colors.accentText : colors.label2}
+                        />
+                        <View style={styles.queueRowText}>
+                          <Text
+                            allowFontScaling
+                            numberOfLines={1}
+                            style={[
+                              styles.queueRowTitle,
+                              { color: alreadyIn ? colors.accentText : colors.label },
+                            ]}
+                          >
+                            {pl.name}
+                          </Text>
+                          <Text
+                            allowFontScaling
+                            numberOfLines={1}
+                            style={[styles.queueRowMeta, { color: colors.label2 }]}
+                          >
+                            {pl.tracks.length} 首{alreadyIn ? ' · 已添加' : ''}
+                          </Text>
+                        </View>
+                      </View>
+                    </Pressable>
+                  );
+                })
+              )}
             </ScrollView>
           </GlassSurface>
         </View>
@@ -1053,5 +1266,42 @@ const styles = StyleSheet.create({
   },
   queueRowMeta: {
     ...typeScale.caption1,
+  },
+  playlistCreateRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    paddingHorizontal: spacing.lg,
+    paddingBottom: spacing.sm,
+  },
+  playlistInput: {
+    flex: 1,
+    minHeight: 40,
+    borderRadius: radii.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: spacing.md,
+    ...typeScale.subhead,
+  },
+  playlistCreateBtn: {
+    minHeight: 40,
+    borderRadius: radii.md,
+    paddingHorizontal: spacing.md,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  playlistCreateBtnText: {
+    ...typeScale.footnote,
+    fontWeight: '600',
+  },
+  playlistFeedbackText: {
+    ...typeScale.footnote,
+    fontWeight: '600',
+    paddingHorizontal: spacing.lg,
+    paddingBottom: spacing.xs,
+  },
+  playlistEmptyText: {
+    ...typeScale.footnote,
+    textAlign: 'center',
+    paddingVertical: spacing.xl,
   },
 });

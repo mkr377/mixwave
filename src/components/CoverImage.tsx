@@ -45,6 +45,30 @@ function buildWebProxyUrl(targetUrl: string): string | undefined {
   }
 }
 
+function buildNativeCoverHeaders(targetUrl: string): Record<string, string> | undefined {
+  if (Platform.OS === 'web') return undefined;
+  if (!/^https?:\/\//i.test(targetUrl)) return undefined;
+  const headers: Record<string, string> = {
+    'User-Agent':
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148',
+  };
+  try {
+    const host = new URL(targetUrl).hostname.toLowerCase();
+    if (host.endsWith('hdslb.com') || host.endsWith('bilibili.com')) {
+      headers.Referer = 'https://www.bilibili.com/';
+    } else if (host.endsWith('gtimg.cn') || host.endsWith('qq.com')) {
+      headers.Referer = 'https://y.qq.com/';
+    } else if (host.endsWith('kuwo.cn')) {
+      headers.Referer = 'https://www.kuwo.cn/';
+    } else if (host.endsWith('126.net') || host.endsWith('163.com')) {
+      headers.Referer = 'https://music.163.com/';
+    }
+  } catch {
+    // Ignore invalid URL.
+  }
+  return headers;
+}
+
 export function buildCoverCandidates(
   uri?: string | null,
   fallbackUris?: Array<string | null | undefined>,
@@ -67,11 +91,14 @@ export function buildCoverCandidates(
   };
 
   for (const item of rawList) {
-    // On web, *.kwcdn.kuwo.cn fails HTTPS TLS cert validation; try http via local proxy directly.
+    // *.kwcdn.kuwo.cn fails HTTPS TLS cert validation on web, iOS and Android;
+    // try HTTP first (via local proxy on web) before falling back to HTTPS.
     const isKuwoHttps = /^https:\/\/[^/]*kwcdn\.kuwo\.cn\//i.test(item);
-    if (Platform.OS === 'web' && isKuwoHttps) {
+    if (isKuwoHttps) {
       const httpUrl = item.replace(/^https:\/\//i, 'http://');
-      pushUnique(buildWebProxyUrl(httpUrl));
+      if (Platform.OS === 'web') {
+        pushUnique(buildWebProxyUrl(httpUrl));
+      }
       pushUnique(httpUrl);
       pushUnique(item);
       continue;
@@ -85,6 +112,9 @@ export function buildCoverCandidates(
         pushUnique(httpsUrl);
         pushUnique(buildWebProxyUrl(httpsUrl));
       }
+    } else if (/^http:\/\//i.test(item)) {
+      const httpsUrl = item.replace(/^http:\/\//i, 'https://');
+      pushUnique(httpsUrl);
     }
   }
 
@@ -132,11 +162,15 @@ export const CoverImage = React.memo(function CoverImage({
   }, [candidatesKey]);
 
   const activeUri = candidates[index];
+  const nativeHeaders = useMemo(
+    () => (activeUri ? buildNativeCoverHeaders(activeUri) : undefined),
+    [activeUri],
+  );
 
   if (activeUri) {
     return (
       <Image
-        source={{ uri: activeUri }}
+        source={nativeHeaders ? { uri: activeUri, headers: nativeHeaders } : { uri: activeUri }}
         onError={() => setIndex((prev) => prev + 1)}
         style={style}
       />

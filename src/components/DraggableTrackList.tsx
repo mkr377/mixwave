@@ -78,7 +78,9 @@ const DraggableRow = React.memo(function DraggableRow({
       toValue: shiftTo,
       duration: 130,
       easing: Easing.out(Easing.cubic),
-      useNativeDriver: USE_NATIVE_DRIVER,
+      // Keep row shift JS-driven so iOS/Android Fabric never retains stale
+      // native CALayer/View translateY after list reorder & cell recycling.
+      useNativeDriver: false,
     }).start();
   }, [isDraggingAny, shiftAnim, shiftTo]);
 
@@ -154,7 +156,7 @@ const DraggableRow = React.memo(function DraggableRow({
           borderBottomColor: colors.separator,
           backgroundColor: colors.bgCell,
           opacity: isHiddenSlot ? 0 : 1,
-          transform: isDraggingAny ? [{ translateY: shiftAnim }] : [{ translateY: 0 }],
+          transform: isDraggingAny ? [{ translateY: shiftAnim }] : undefined,
         },
       ]}
     >

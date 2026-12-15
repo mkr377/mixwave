@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useMemo } from 'react';
 import {
   Pressable,
   StyleSheet,
@@ -9,7 +9,10 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
+import { useDownloadStore } from '../store/downloadStore';
+import { useLibraryStore } from '../store/libraryStore';
 import { usePlayerStore } from '../store/playerStore';
+import { enrichMissingTrackCovers } from '../services/coverEnrichService';
 import { togglePlayPause } from '../services/playbackService';
 import { useTheme } from '../theme';
 import { radii, spacing, typeScale } from '../theme/tokens';
@@ -32,6 +35,33 @@ export function MiniPlayer({ style }: MiniPlayerProps): React.ReactElement | nul
   const isLoading = usePlayerStore((s) => s.isLoading);
   const positionMs = usePlayerStore((s) => s.positionMs);
   const durationMs = usePlayerStore((s) => s.durationMs);
+  const downloadRecord = useDownloadStore((s) =>
+    track ? s.records.find((r) => r.canonicalKey === track.canonicalKey) : undefined,
+  );
+  const libraryCoverUrl = useLibraryStore((s) => {
+    if (!track) return undefined;
+    const key = track.canonicalKey;
+    const fav = s.favorites.find((t) => t.canonicalKey === key && t.meta.coverUrl);
+    if (fav?.meta.coverUrl) return fav.meta.coverUrl;
+    const rec = s.recentTracks.find((t) => t.canonicalKey === key && t.meta.coverUrl);
+    if (rec?.meta.coverUrl) return rec.meta.coverUrl;
+    for (const pl of s.playlists) {
+      const hit = pl.tracks.find((t) => t.canonicalKey === key && t.meta.coverUrl);
+      if (hit?.meta.coverUrl) return hit.meta.coverUrl;
+    }
+    return undefined;
+  });
+
+  const fallbackCoverUris = useMemo(
+    () => [libraryCoverUrl, downloadRecord?.coverUri, downloadRecord?.coverUrl],
+    [downloadRecord?.coverUri, downloadRecord?.coverUrl, libraryCoverUrl],
+  );
+
+  useEffect(() => {
+    if (track && !track.meta.coverUrl && !libraryCoverUrl && !downloadRecord?.coverUri && !downloadRecord?.coverUrl) {
+      void enrichMissingTrackCovers([track], 1);
+    }
+  }, [downloadRecord?.coverUri, downloadRecord?.coverUrl, libraryCoverUrl, track]);
 
   if (!track) return null;
 
@@ -48,7 +78,8 @@ export function MiniPlayer({ style }: MiniPlayerProps): React.ReactElement | nul
           style={styles.metaButton}
         >
           <CoverImage
-            uri={track.meta.coverUrl}
+            uri={track.meta.coverUrl ?? libraryCoverUrl ?? downloadRecord?.coverUri ?? downloadRecord?.coverUrl}
+            fallbackUris={fallbackCoverUris}
             style={styles.cover}
             fallbackIcon="musical-notes"
             fallbackIconSize={20}

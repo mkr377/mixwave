@@ -34,6 +34,7 @@ export interface PlayerState {
   setSourceNotice: (notice: PlaybackSourceNotice | undefined) => void;
   setShowQueue: (show: boolean) => void;
   updateTrack: (track: UnifiedTrack) => void;
+  setTrackCover: (canonicalKey: string, coverUrl: string) => void;
   reset: () => void;
 }
 
@@ -105,5 +106,17 @@ export const usePlayerStore = create<PlayerState>()((set) => ({
           ? track
           : state.currentTrack,
     })),
+  setTrackCover: (canonicalKey, coverUrl) =>
+    set((state) => {
+      if (!coverUrl) return state;
+      const patch = (t: UnifiedTrack): UnifiedTrack =>
+        t.canonicalKey === canonicalKey && !t.meta.coverUrl
+          ? { ...t, meta: { ...t.meta, coverUrl } }
+          : t;
+      return {
+        queue: state.queue.map(patch),
+        currentTrack: state.currentTrack ? patch(state.currentTrack) : null,
+      };
+    }),
   reset: () => set({ ...initialState }),
 }));

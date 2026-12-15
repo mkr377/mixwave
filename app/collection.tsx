@@ -2,13 +2,14 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
   View,
 } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import type { UnifiedTrack } from '../src/core/models';
@@ -45,6 +46,7 @@ export default function CollectionScreen(): React.ReactElement {
     coverUrl?: string;
   }>();
   const { colors } = useTheme();
+  const insets = useSafeAreaInsets();
   const { isDesktop, contentWidth, contentPadding } = useResponsive();
   const innerDesktopWidth = Math.min(1160, Math.max(480, contentWidth - contentPadding * 2));
   const favorites = useLibraryStore((s) => s.favorites);
@@ -423,7 +425,7 @@ export default function CollectionScreen(): React.ReactElement {
       <LocatePlayingButton
         visible={currentTrackIndex >= 0 && locateVisible}
         onPress={handleLocateCurrentTrack}
-        bottomOffset={isDesktop ? 28 : 112}
+        bottomOffset={isDesktop ? 28 : 104 + (Platform.OS === 'ios' ? insets.bottom : 0)}
         rightOffset={isDesktop ? 28 : 18}
       />
     </SafeAreaView>

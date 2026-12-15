@@ -1,6 +1,7 @@
 import type { UnifiedTrack } from '../core/models';
 import { useDownloadStore } from '../store/downloadStore';
 import { useLibraryStore } from '../store/libraryStore';
+import { usePlayerStore } from '../store/playerStore';
 import { getAggregator } from './musicService';
 
 const attemptedKeys = new Set<string>();
@@ -92,6 +93,7 @@ export async function enrichMissingTrackCovers(
     const localCover = knownCovers.get(track.canonicalKey);
     if (localCover) {
       useLibraryStore.getState().setTrackCover(track.canonicalKey, localCover);
+      usePlayerStore.getState().setTrackCover(track.canonicalKey, localCover);
       const dl = useDownloadStore.getState().getByKey(track.canonicalKey);
       if (dl && !dl.coverUrl) {
         useDownloadStore.getState().upsertRecord({ ...dl, coverUrl: localCover });
@@ -120,6 +122,7 @@ export async function enrichMissingTrackCovers(
         const cover = await resolveCoverForTrack(target);
         if (cover) {
           useLibraryStore.getState().setTrackCover(target.canonicalKey, cover);
+          usePlayerStore.getState().setTrackCover(target.canonicalKey, cover);
           const dl = useDownloadStore.getState().getByKey(target.canonicalKey);
           if (dl && !dl.coverUrl) {
             useDownloadStore.getState().upsertRecord({ ...dl, coverUrl: cover });
