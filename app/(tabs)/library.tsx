@@ -17,6 +17,7 @@ import { useLocalSearchParams } from 'expo-router';
 import type { SourceBinding, UnifiedTrack } from '../../src/core/models';
 import type { PlaylistPlatformInput } from '../../src/core/playlist/PlaylistImporter';
 import {
+  AddTracksPickerModal,
   CoverImage,
   FeedbackPressable,
   GlassSurface,
@@ -24,6 +25,7 @@ import {
   PlayingSpectrum,
   ReorderTracksModal,
   TrackRow,
+  type TrackPickerSource,
   useScrollLocateVisibility,
 } from '../../src/components';
 import { useResponsive, useTheme } from '../../src/theme';
@@ -137,6 +139,9 @@ export default function LibraryScreen(): React.ReactElement {
     { kind: 'favorites' } | { kind: 'playlist'; id: string } | null
   >(null);
   const [actionSheetTarget, setActionSheetTarget] = useState<
+    { kind: 'favorites' } | { kind: 'playlist'; id: string } | null
+  >(null);
+  const [addTracksTarget, setAddTracksTarget] = useState<
     { kind: 'favorites' } | { kind: 'playlist'; id: string } | null
   >(null);
   const [playlistModalVisible, setPlaylistModalVisible] = useState(false);
@@ -1533,6 +1538,7 @@ export default function LibraryScreen(): React.ReactElement {
       <Modal
         visible={coverPickerMeta !== null}
         transparent
+        statusBarTranslucent
         animationType="fade"
         onRequestClose={() => setCoverPickerTarget(null)}
       >
@@ -1655,6 +1661,7 @@ export default function LibraryScreen(): React.ReactElement {
       <Modal
         visible={importModalVisible}
         transparent
+        statusBarTranslucent
         animationType="fade"
         onRequestClose={() => {
           if (!importing) setImportModalVisible(false);
@@ -1783,6 +1790,7 @@ export default function LibraryScreen(): React.ReactElement {
       <Modal
         visible={playlistModalVisible}
         transparent
+        statusBarTranslucent
         animationType="fade"
         onRequestClose={() => setPlaylistModalVisible(false)}
       >
@@ -1860,13 +1868,13 @@ export default function LibraryScreen(): React.ReactElement {
           ? favoritesCoverUrl ?? sheetCoverCandidates[0]
           : targetPlaylist!.coverUrl ?? sheetCoverCandidates[0];
         const canPickCover = sheetTracks.some((t) => Boolean(t.meta.coverUrl));
-        const canReorder = !isSearchingLibrary && !offlineOnly && sheetTracks.length > 1;
 
         return (
           <Modal
             visible
             transparent
-            animationType={isDesktop ? 'fade' : 'slide'}
+            statusBarTranslucent
+            animationType="fade"
             onRequestClose={() => setActionSheetTarget(null)}
           >
             <View style={[styles.sheetRoot, isDesktop && styles.sheetRootDesktop]}>
@@ -1920,21 +1928,20 @@ export default function LibraryScreen(): React.ReactElement {
                 </View>
 
                 <View style={styles.sheetList}>
-                  {!isFavTarget && sheetTracks.length > 0 ? (
-                    <Pressable
-                      accessibilityRole="button"
-                      onPress={() => {
-                        setActionSheetTarget(null);
-                        handleFavoriteAllPlaylist(targetPlaylist!.name, targetPlaylist!.tracks);
-                      }}
-                      style={[styles.sheetRow, { borderBottomColor: colors.separator }]}
-                    >
-                      <Ionicons name="heart-outline" size={20} color={colors.accentText} />
-                      <Text allowFontScaling style={[styles.sheetRowText, { color: colors.label }]}>
-                        全部添加到我喜欢
-                      </Text>
-                    </Pressable>
-                  ) : null}
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => {
+                      const target = actionSheetTarget;
+                      setActionSheetTarget(null);
+                      setAddTracksTarget(target);
+                    }}
+                    style={[styles.sheetRow, { borderBottomColor: colors.separator }]}
+                  >
+                    <Ionicons name="add-circle-outline" size={20} color={colors.accentText} />
+                    <Text allowFontScaling style={[styles.sheetRowText, { color: colors.label }]}>
+                      添加歌曲
+                    </Text>
+                  </Pressable>
 
                   {canPickCover ? (
                     <Pressable
@@ -1949,23 +1956,6 @@ export default function LibraryScreen(): React.ReactElement {
                       <Ionicons name="image-outline" size={20} color={colors.label} />
                       <Text allowFontScaling style={[styles.sheetRowText, { color: colors.label }]}>
                         更换封面
-                      </Text>
-                    </Pressable>
-                  ) : null}
-
-                  {canReorder ? (
-                    <Pressable
-                      accessibilityRole="button"
-                      onPress={() => {
-                        const target = actionSheetTarget;
-                        setActionSheetTarget(null);
-                        setReorderTarget(target);
-                      }}
-                      style={[styles.sheetRow, { borderBottomColor: colors.separator }]}
-                    >
-                      <Ionicons name="swap-vertical-outline" size={20} color={colors.label} />
-                      <Text allowFontScaling style={[styles.sheetRowText, { color: colors.label }]}>
-                        调节歌曲顺序
                       </Text>
                     </Pressable>
                   ) : null}
@@ -2005,6 +1995,56 @@ export default function LibraryScreen(): React.ReactElement {
               </GlassSurface>
             </View>
           </Modal>
+        );
+      })()}
+
+      {(() => {
+        if (!addTracksTarget) return null;
+        const isFavTarget = addTracksTarget.kind === 'favorites';
+        const targetPlaylist =
+          addTracksTarget.kind === 'playlist'
+            ? playlists.find((p) => p.id === addTracksTarget.id)
+            : undefined;
+        if (!isFavTarget && !targetPlaylist) return null;
+
+        const targetTitle = isFavTarget ? '我喜欢的音乐' : targetPlaylist!.name;
+        const existingKeys = new Set(
+          (isFavTarget ? favorites : targetPlaylist!.tracks).map((t) => t.canonicalKey),
+        );
+        const sources: TrackPickerSource[] = [];
+        if (!isFavTarget && favorites.length > 0) {
+          sources.push({ id: 'favorites', label: '我喜欢的音乐', tracks: favorites });
+        }
+        for (const pl of playlists) {
+          if (!isFavTarget && pl.id === targetPlaylist!.id) continue;
+          if (pl.tracks.length === 0) continue;
+          sources.push({ id: `pl:${pl.id}`, label: pl.name, tracks: pl.tracks });
+        }
+        if (recentTracks.length > 0) {
+          sources.push({ id: 'recent', label: '最近播放', tracks: recentTracks });
+        }
+
+        return (
+          <AddTracksPickerModal
+            visible
+            targetTitle={targetTitle}
+            existingKeys={existingKeys}
+            sources={sources}
+            onConfirm={(selectedTracks) => {
+              if (isFavTarget) {
+                const added = addFavorites(selectedTracks);
+                if (added > 0) {
+                  useSyncStore.getState().markDirty(`favorites:add:${Date.now()}`);
+                }
+              } else {
+                for (const track of selectedTracks) {
+                  addTrackToPlaylist(targetPlaylist!.id, track);
+                }
+                useSyncStore.getState().markDirty(`playlist:${targetPlaylist!.id}:${Date.now()}`);
+              }
+            }}
+            onClose={() => setAddTracksTarget(null)}
+          />
         );
       })()}
       <LocatePlayingButton

@@ -12,3 +12,4 @@ export * from './TapFeedback';
 export * from './PlayingSpectrum';
 export * from './DraggableTrackList';
 export * from './LocatePlayingButton';
+export * from './AddTracksPickerModal';

@@ -653,7 +653,8 @@ export default function PlayerScreen(): React.ReactElement {
       <Modal
         visible={showQueue}
         transparent
-        animationType={isDesktop ? 'fade' : 'slide'}
+        statusBarTranslucent
+        animationType="fade"
         onRequestClose={() => setShowQueue(false)}
       >
         <View style={[styles.queueRoot, isDesktop && styles.queueRootDesktop]}>
@@ -749,7 +750,8 @@ export default function PlayerScreen(): React.ReactElement {
       <Modal
         visible={showPlaylistPicker}
         transparent
-        animationType={isDesktop ? 'fade' : 'slide'}
+        statusBarTranslucent
+        animationType="fade"
         onRequestClose={() => setShowPlaylistPicker(false)}
       >
         <View style={[styles.queueRoot, isDesktop && styles.queueRootDesktop]}>

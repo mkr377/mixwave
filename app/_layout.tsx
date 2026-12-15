@@ -7,6 +7,7 @@ import { ThemeProvider, useTheme } from '../src/theme';
 import { setPlaybackFailureHandler } from '../src/services/playbackService';
 import { startAutoSyncLifecycle } from '../src/services/syncService';
 import { startIOSLiveActivityLifecycle } from '../src/services/iosLiveActivityService';
+import { startDesktopTaskbarLifecycle } from '../src/services/desktopTaskbarService';
 import { initWebRuntime } from '../src/platform/webRuntime';
 
 function AppShell({ children }: { children: React.ReactNode }): React.ReactElement {
@@ -24,9 +25,11 @@ function RootNavigator(): React.ReactElement {
     });
     const stopSync = startAutoSyncLifecycle();
     const stopIOSLiveActivity = startIOSLiveActivityLifecycle();
+    const stopDesktopTaskbar = startDesktopTaskbarLifecycle();
     return () => {
       stopSync();
       stopIOSLiveActivity();
+      stopDesktopTaskbar();
       setPlaybackFailureHandler(null);
     };
   }, []);
