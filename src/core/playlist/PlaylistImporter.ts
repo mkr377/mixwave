@@ -376,8 +376,8 @@ async function fetchNeteasePlaylist(
 
   // Backup nodes: injahow & qijieya Meting gateways (often return full >200 track playlists).
   const backupUrls = [
-    `https://api.injahow.cn/meting/?server=netease&type=playlist&id=${encodeURIComponent(playlistId)}`,
     `https://api.qijieya.cn/meting/?server=netease&type=playlist&id=${encodeURIComponent(playlistId)}`,
+    `https://api.injahow.cn/meting/?server=netease&type=playlist&id=${encodeURIComponent(playlistId)}`,
   ];
   for (const url of backupUrls) {
     try {

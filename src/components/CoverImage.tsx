@@ -45,6 +45,11 @@ function buildWebProxyUrl(targetUrl: string): string | undefined {
   }
 }
 
+const METING_MIRRORS = [
+  'https://api.qijieya.cn/meting/',
+  'https://api.injahow.cn/meting/',
+];
+
 export function buildCoverCandidates(
   uri?: string | null,
   fallbackUris?: Array<string | null | undefined>,
@@ -67,6 +72,24 @@ export function buildCoverCandidates(
   };
 
   for (const item of rawList) {
+    // Meting public pic endpoints (e.g. api.injahow.cn) frequently hit daily rate
+    // limits and return JSON instead of redirecting to the image. Automatically
+    // mirror across healthy Meting nodes so cached playlists keep their covers.
+    const metingMatch = /^https?:\/\/(?:api\.injahow\.cn|api\.qijieya\.cn)\/meting\/(\?.*)$/i.exec(
+      item,
+    );
+    if (metingMatch) {
+      const query = metingMatch[1];
+      for (const mirror of METING_MIRRORS) {
+        const candidate = `${mirror}${query}`;
+        pushUnique(candidate);
+        if (Platform.OS === 'web') {
+          pushUnique(buildWebProxyUrl(candidate));
+        }
+      }
+      continue;
+    }
+
     // *.kwcdn.kuwo.cn fails HTTPS TLS cert validation, while *.kuwo.cn serves
     // the exact same album art over valid HTTPS (critical under iOS ATS / LiveContainer).
     const kuwoMatch = /^https?:\/\/([^/]+)\.kwcdn\.kuwo\.cn(\/.*)$/i.exec(item);
