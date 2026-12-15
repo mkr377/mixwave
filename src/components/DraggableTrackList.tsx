@@ -174,14 +174,10 @@ const DraggableRow = React.memo(function DraggableRow({
           triggerTap();
           onPlayTrack(track, index);
         }}
-        style={(state) => {
-          const hovered = (state as { hovered?: boolean }).hovered;
-          return [
-            styles.mainPress,
-            hovered && !isDraggingAny ? { backgroundColor: colors.fillSecondary } : null,
-            Platform.OS === 'web' && onPlayTrack ? ({ cursor: 'pointer' } as never) : null,
-          ];
-        }}
+        style={[
+          styles.mainPress,
+          Platform.OS === 'web' && onPlayTrack ? ({ cursor: 'pointer' } as never) : null,
+        ]}
       >
         <View style={styles.indexBadge}>
           {isCurrent ? (
