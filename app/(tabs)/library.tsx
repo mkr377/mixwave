@@ -121,11 +121,16 @@ export default function LibraryScreen(): React.ReactElement {
   const [offlineOnly, setOfflineOnly] = useState(false);
   const [libraryQuery, setLibraryQuery] = useState('');
   const [reorderingListKey, setReorderingListKey] = useState<string | null>(null);
-  const [isDraggingReorder, setIsDraggingReorder] = useState(false);
   const scrollRef = useRef<ScrollView>(null);
+  const isDraggingReorderRef = useRef(false);
   const sectionYRef = useRef<Record<string, number>>({});
   const playlistCardYRef = useRef<Record<string, number>>({});
   const { visible: locateVisible, notifyScroll } = useScrollLocateVisibility(2400);
+
+  const handleReorderDragStateChange = (dragging: boolean) => {
+    isDraggingReorderRef.current = dragging;
+    scrollRef.current?.setNativeProps?.({ scrollEnabled: !dragging });
+  };
   const [favoritesExpanded, setFavoritesExpanded] = useState(false);
   const [recentExpanded, setRecentExpanded] = useState(false);
   const [expandedPlaylistId, setExpandedPlaylistId] = useState<string | null>(null);
@@ -405,7 +410,7 @@ export default function LibraryScreen(): React.ReactElement {
           <DraggableTrackList
             tracks={shown}
             onReorder={onReorder}
-            onDragStateChange={setIsDraggingReorder}
+            onDragStateChange={handleReorderDragStateChange}
           />
           {remaining > 0 ? (
             <Pressable
@@ -696,9 +701,12 @@ export default function LibraryScreen(): React.ReactElement {
     <SafeAreaView style={[styles.safe, { backgroundColor: colors.bgGrouped }]} edges={['top']}>
       <ScrollView
         ref={scrollRef}
-        scrollEnabled={!isDraggingReorder}
-        onScroll={notifyScroll}
-        onScrollBeginDrag={notifyScroll}
+        onScroll={() => {
+          if (!isDraggingReorderRef.current) notifyScroll();
+        }}
+        onScrollBeginDrag={() => {
+          if (!isDraggingReorderRef.current) notifyScroll();
+        }}
         scrollEventThrottle={100}
         contentContainerStyle={[
           styles.content,
@@ -1957,7 +1965,7 @@ export default function LibraryScreen(): React.ReactElement {
         </View>
       </Modal>
       <LocatePlayingButton
-        visible={Boolean(currentTrackLocation) && locateVisible && !isDraggingReorder}
+        visible={Boolean(currentTrackLocation) && locateVisible && !reorderingListKey}
         onPress={handleLocateCurrentTrack}
         bottomOffset={isDesktop ? 28 : 148}
         rightOffset={isDesktop ? 28 : 18}

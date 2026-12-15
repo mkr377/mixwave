@@ -55,8 +55,11 @@ const DraggableRow = React.memo(function DraggableRow({
     () =>
       PanResponder.create({
         onStartShouldSetPanResponder: () => true,
+        onStartShouldSetPanResponderCapture: () => true,
         onMoveShouldSetPanResponder: () => true,
+        onMoveShouldSetPanResponderCapture: () => true,
         onPanResponderTerminationRequest: () => false,
+        onShouldBlockNativeResponder: () => true,
         onPanResponderGrant: () => {
           callbacksRef.current.onDragStart(callbacksRef.current.index);
         },
@@ -148,6 +151,10 @@ const DraggableRow = React.memo(function DraggableRow({
 
       <View
         {...panResponder.panHandlers}
+        onTouchStart={() => {
+          // Synchronously lock parent ScrollView before Android native scroll interception.
+          callbacksRef.current.onDragStart(callbacksRef.current.index);
+        }}
         accessibilityRole="adjustable"
         accessibilityLabel={`拖动调整 ${track.meta.title} 的顺序`}
         style={[
@@ -264,6 +271,7 @@ export function DraggableTrackList({
 
   const handleDragStart = useCallback(
     (idx: number) => {
+      if (draggingIndexRef.current === idx) return;
       resetAllShifts();
       draggingIndexRef.current = idx;
       targetIndexRef.current = idx;
