@@ -29,6 +29,7 @@ export interface ReorderTracksModalProps {
   visible: boolean;
   title: string;
   tracks: UnifiedTrack[];
+  currentTrackKey?: string;
   onReorder: (fromIndex: number, toIndex: number) => void;
   onClose: () => void;
 }
@@ -36,6 +37,7 @@ export interface ReorderTracksModalProps {
 interface DraggableRowProps {
   track: UnifiedTrack;
   index: number;
+  isCurrent: boolean;
   isHiddenSlot: boolean;
   shiftTo: number;
   onPrepareGrab: (index: number, pageY: number) => void;
@@ -48,6 +50,7 @@ interface DraggableRowProps {
 const DraggableRow = React.memo(function DraggableRow({
   track,
   index,
+  isCurrent,
   isHiddenSlot,
   shiftTo,
   onPrepareGrab,
@@ -154,13 +157,21 @@ const DraggableRow = React.memo(function DraggableRow({
       ]}
     >
       <View style={styles.indexBadge}>
-        <Text allowFontScaling style={[styles.indexText, { color: colors.label3 }]}>
-          {index + 1}
-        </Text>
+        {isCurrent ? (
+          <Ionicons name="musical-notes" size={15} color={colors.accentText} />
+        ) : (
+          <Text allowFontScaling style={[styles.indexText, { color: colors.label3 }]}>
+            {index + 1}
+          </Text>
+        )}
       </View>
 
       <View style={styles.info}>
-        <Text allowFontScaling numberOfLines={1} style={[styles.title, { color: colors.label }]}>
+        <Text
+          allowFontScaling
+          numberOfLines={1}
+          style={[styles.title, { color: isCurrent ? colors.accentText : colors.label }]}
+        >
           {track.meta.title}
         </Text>
         <Text allowFontScaling numberOfLines={1} style={[styles.subtitle, { color: colors.label2 }]}>
@@ -213,16 +224,35 @@ export function ReorderTracksModal({
   visible,
   title,
   tracks,
+  currentTrackKey,
   onReorder,
   onClose,
 }: ReorderTracksModalProps): React.ReactElement {
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
+  const flatListRef = useRef<FlatList<UnifiedTrack>>(null);
   const [dragState, setDragState] = useState<{
     fromIndex: number;
     toIndex: number;
     track: UnifiedTrack;
   } | null>(null);
+
+  const currentPlayingIndex = useMemo(
+    () =>
+      currentTrackKey
+        ? tracks.findIndex((t) => t.canonicalKey === currentTrackKey)
+        : -1,
+    [currentTrackKey, tracks],
+  );
+
+  const handleLocatePlaying = useCallback(() => {
+    if (currentPlayingIndex < 0) return;
+    flatListRef.current?.scrollToIndex({
+      index: currentPlayingIndex,
+      animated: true,
+      viewPosition: 0.35,
+    });
+  }, [currentPlayingIndex]);
 
   const floatingY = useRef(new Animated.Value(0)).current;
   const scrollOffsetRef = useRef(0);
@@ -377,6 +407,7 @@ export function ReorderTracksModal({
         <DraggableRow
           track={item}
           index={index}
+          isCurrent={Boolean(currentTrackKey) && item.canonicalKey === currentTrackKey}
           isHiddenSlot={isHiddenSlot}
           shiftTo={shiftTo}
           onPrepareGrab={handlePrepareGrab}
@@ -388,6 +419,7 @@ export function ReorderTracksModal({
       );
     },
     [
+      currentTrackKey,
       dragState,
       handleCancelGrab,
       handleDragEnd,
@@ -427,26 +459,42 @@ export function ReorderTracksModal({
                 : '按住三横杠微停片刻变红框后上下拖动，点箭头一键置顶'}
             </Text>
           </View>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="完成排序"
-            onPress={() => {
-              clearGrabTimer();
-              setDragState(null);
-              onClose();
-            }}
-            style={[styles.doneBtn, { backgroundColor: colors.accentFill }]}
-          >
-            <Text allowFontScaling style={[styles.doneBtnText, { color: colors.onAccent }]}>
-              完成
-            </Text>
-          </Pressable>
+          <View style={styles.topBarActions}>
+            {currentPlayingIndex >= 0 ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="定位到正在播放的歌曲"
+                onPress={handleLocatePlaying}
+                style={[
+                  styles.locateBtn,
+                  { backgroundColor: colors.fillSecondary },
+                ]}
+              >
+                <Ionicons name="locate-outline" size={18} color={colors.accentText} />
+              </Pressable>
+            ) : null}
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="完成排序"
+              onPress={() => {
+                clearGrabTimer();
+                setDragState(null);
+                onClose();
+              }}
+              style={[styles.doneBtn, { backgroundColor: colors.accentFill }]}
+            >
+              <Text allowFontScaling style={[styles.doneBtnText, { color: colors.onAccent }]}>
+                完成
+              </Text>
+            </Pressable>
+          </View>
         </View>
 
         <View style={styles.listStage}>
           <FlatList
+            ref={flatListRef}
             data={tracks}
-            extraData={dragState}
+            extraData={{ dragState, currentTrackKey }}
             keyExtractor={keyExtractor}
             renderItem={renderItem}
             getItemLayout={getItemLayout}
@@ -528,6 +576,18 @@ const styles = StyleSheet.create({
   },
   topSub: {
     ...typeScale.caption1,
+  },
+  topBarActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  locateBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   doneBtn: {
     paddingHorizontal: spacing.lg,

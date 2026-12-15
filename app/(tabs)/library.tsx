@@ -1881,6 +1881,7 @@ export default function LibraryScreen(): React.ReactElement {
               visible
               title="我喜欢的音乐"
               tracks={favorites}
+              currentTrackKey={currentTrack?.canonicalKey}
               onReorder={(from, to) => {
                 reorderFavorite(from, to);
                 useSyncStore.getState().markDirty(`favorites:reorder:${Date.now()}`);
@@ -1896,6 +1897,7 @@ export default function LibraryScreen(): React.ReactElement {
             visible
             title={pl.name}
             tracks={pl.tracks}
+            currentTrackKey={currentTrack?.canonicalKey}
             onReorder={(from, to) => {
               reorderPlaylistTrack(pl.id, from, to);
               useSyncStore.getState().markDirty(`playlist:${pl.id}:reorder:${Date.now()}`);
