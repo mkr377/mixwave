@@ -39,21 +39,32 @@ export default function TabsLayout(): React.ReactElement {
             },
         tabBarBackground: isDesktop
           ? undefined
-          : () => (
-              <BlurView
-                intensity={38}
-                tint={isDark ? 'dark' : 'light'}
-                experimentalBlurMethod={Platform.OS === 'android' ? 'dimezisBlurView' : undefined}
-                style={[
-                  StyleSheet.absoluteFill,
-                  {
-                    backgroundColor: isDark
-                      ? 'rgba(28,28,30,0.28)'
-                      : 'rgba(255,255,255,0.24)',
-                  },
-                ]}
-              />
-            ),
+          : () =>
+              Platform.OS === 'ios' ? (
+                <BlurView
+                  intensity={38}
+                  tint={isDark ? 'dark' : 'light'}
+                  style={[
+                    StyleSheet.absoluteFill,
+                    {
+                      backgroundColor: isDark
+                        ? 'rgba(28,28,30,0.28)'
+                        : 'rgba(255,255,255,0.24)',
+                    },
+                  ]}
+                />
+              ) : (
+                <View
+                  style={[
+                    StyleSheet.absoluteFill,
+                    {
+                      backgroundColor: isDark
+                        ? 'rgba(28,28,30,0.88)'
+                        : 'rgba(255,255,255,0.86)',
+                    },
+                  ]}
+                />
+              ),
       }}
     >
       <Tabs.Screen
