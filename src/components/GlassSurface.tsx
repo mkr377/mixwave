@@ -26,13 +26,13 @@ export function GlassSurface({
 }: GlassSurfaceProps): React.ReactElement {
   const { colors, isDark } = useTheme();
   const resolvedTint = tint ?? (isDark ? 'dark' : 'light');
-  const isIOS = Platform.OS === 'ios';
-  const resolvedBg = isIOS
+  const isNative = Platform.OS !== 'web';
+  const resolvedBg = isNative
     ? isDark
       ? 'rgba(28, 28, 30, 0.28)'
       : 'rgba(255, 255, 255, 0.30)'
     : colors.glassTint;
-  const resolvedIntensity = isIOS ? Math.min(intensity, 42) : intensity;
+  const resolvedIntensity = isNative ? Math.min(intensity, 42) : intensity;
   return (
     <View
       style={[
@@ -48,6 +48,7 @@ export function GlassSurface({
       <BlurView
         intensity={resolvedIntensity}
         tint={resolvedTint}
+        experimentalBlurMethod={Platform.OS === 'android' ? 'dimezisBlurView' : undefined}
         style={StyleSheet.absoluteFill}
         pointerEvents="none"
       />
