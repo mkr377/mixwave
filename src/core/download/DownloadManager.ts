@@ -9,6 +9,7 @@ export interface ResolvedDownloadSource {
   coverUrl?: string;
   lrcText?: string;
   lrcUrl?: string;
+  headers?: Record<string, string>;
 }
 
 export interface DownloadManagerOptions {
@@ -330,6 +331,7 @@ export class DownloadManager {
           try {
             const result = await this.fileStore.download(source.playUrl, destPath, {
               signal: controller.signal,
+              headers: source.headers,
               onProgress: (event) => {
                 if (controller.signal.aborted) return;
                 const current = this.records.get(key);

@@ -178,10 +178,31 @@ export class AudioPlayerEngine {
       });
       return;
     }
+    if (
+      this.loaded &&
+      !this.state.error &&
+      this.state.currentTrack?.canonicalKey === targetTrack.canonicalKey
+    ) {
+      this.setState({ queue, currentIndex: clamped });
+      if (!this.state.isPlaying) {
+        void this.play();
+      }
+      return;
+    }
     void this.playCandidate(targetTrack, queue, clamped);
   }
 
   async playTrack(track: UnifiedTrack): Promise<void> {
+    if (
+      this.loaded &&
+      !this.state.error &&
+      this.state.currentTrack?.canonicalKey === track.canonicalKey
+    ) {
+      if (!this.state.isPlaying) {
+        await this.play();
+      }
+      return;
+    }
     const existingIndex = this.state.queue.findIndex(
       (t) => t.canonicalKey === track.canonicalKey,
     );
@@ -201,6 +222,17 @@ export class AudioPlayerEngine {
   async playIndex(index: number): Promise<void> {
     if (index < 0 || index >= this.state.queue.length) return;
     const targetTrack = this.state.queue[index];
+    if (
+      this.loaded &&
+      !this.state.error &&
+      this.state.currentTrack?.canonicalKey === targetTrack.canonicalKey
+    ) {
+      this.setState({ currentIndex: index });
+      if (!this.state.isPlaying) {
+        await this.play();
+      }
+      return;
+    }
     await this.playCandidate(targetTrack, [...this.state.queue], index);
   }
 

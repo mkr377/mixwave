@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import MediaPlayer
 import UIKit
@@ -56,9 +57,21 @@ class MixWaveLiveActivityModule: RCTEventEmitter {
     sendEvent(withName: "onRemoteCommand", body: body)
   }
 
+  private func activatePlaybackAudioSession() {
+    let session = AVAudioSession.sharedInstance()
+    do {
+      try session.setCategory(.playback, mode: .default, options: [])
+      try session.setActive(true)
+    } catch {
+      // Ignore if already configured by expo-av.
+    }
+    UIApplication.shared.beginReceivingRemoteControlEvents()
+  }
+
   private func registerRemoteCommands() {
     guard !remoteCommandsRegistered else { return }
     remoteCommandsRegistered = true
+    activatePlaybackAudioSession()
     let center = MPRemoteCommandCenter.shared()
 
     center.playCommand.isEnabled = true
@@ -107,6 +120,7 @@ class MixWaveLiveActivityModule: RCTEventEmitter {
     DispatchQueue.main.async { [weak self] in
       guard let self = self else { return }
       self.registerRemoteCommands()
+      self.activatePlaybackAudioSession()
       self.latestPayload = dict
       self.applyNowPlayingInfo(dict)
       self.updateLiveActivityIfAvailable(dict)

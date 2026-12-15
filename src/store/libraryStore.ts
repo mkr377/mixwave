@@ -186,13 +186,15 @@ export const useLibraryStore = create<LibraryState>()(
       const nextUpdatedAt = { ...state.favoriteUpdatedAt };
       const addedKeys = new Set<string>();
 
-      for (const track of tracks) {
+      for (let i = 0; i < tracks.length; i += 1) {
+        const track = tracks[i];
         if (existingKeys.has(track.canonicalKey)) continue;
         existingKeys.add(track.canonicalKey);
         addedKeys.add(track.canonicalKey);
         additions.push(track);
-        nextAddedAt[track.canonicalKey] = now;
-        nextUpdatedAt[track.canonicalKey] = now;
+        const ts = Math.max(1, now - i);
+        nextAddedAt[track.canonicalKey] = ts;
+        nextUpdatedAt[track.canonicalKey] = ts;
       }
       addedCount = additions.length;
       if (addedCount === 0) return state;
@@ -516,8 +518,12 @@ export const useLibraryStore = create<LibraryState>()(
 
   exportSyncDocument: (deviceId, now = Date.now()) => {
     const state = get();
-    const activeFavorites = state.favorites.map((track) => {
-      const addedAt = state.favoriteAddedAt[track.canonicalKey] ?? now;
+    let prevAddedAt = Number.POSITIVE_INFINITY;
+    const activeFavorites = state.favorites.map((track, index) => {
+      const rawAddedAt = state.favoriteAddedAt[track.canonicalKey] ?? Math.max(1, now - index);
+      const addedAt =
+        rawAddedAt >= prevAddedAt ? Math.max(1, prevAddedAt - 1) : rawAddedAt;
+      prevAddedAt = addedAt;
       const updatedAt = state.favoriteUpdatedAt[track.canonicalKey] ?? addedAt;
       return toSyncTrackRecord(track, { addedAt, updatedAt });
     });

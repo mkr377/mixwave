@@ -1,4 +1,9 @@
-import { Audio, type AVPlaybackStatus } from 'expo-av';
+import {
+  Audio,
+  InterruptionModeAndroid,
+  InterruptionModeIOS,
+  type AVPlaybackStatus,
+} from 'expo-av';
 import { resolveWebDownloadUri } from '../../platform/webDownloadStore';
 import type { AudioPlaybackBackend, BackendPlaybackStatus } from './AudioPlaybackEngineTypes';
 
@@ -74,7 +79,9 @@ export class ExpoAvBackend implements AudioPlaybackBackend {
     await Audio.setAudioModeAsync({
       staysActiveInBackground: true,
       playsInSilentModeIOS: true,
-      shouldDuckAndroid: true,
+      interruptionModeIOS: InterruptionModeIOS.DoNotMix,
+      interruptionModeAndroid: InterruptionModeAndroid.DoNotMix,
+      shouldDuckAndroid: false,
       playThroughEarpieceAndroid: false,
     });
     const source = buildWebAudioSource(uri, meta?.headers);

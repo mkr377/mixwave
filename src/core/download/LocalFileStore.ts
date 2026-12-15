@@ -6,6 +6,7 @@ export interface DownloadProgressEvent {
 export interface DownloadFileOptions {
   onProgress?: (event: DownloadProgressEvent) => void;
   signal?: AbortSignal;
+  headers?: Record<string, string>;
 }
 
 export interface DownloadFileResult {

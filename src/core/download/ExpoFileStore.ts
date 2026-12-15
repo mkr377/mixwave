@@ -9,6 +9,34 @@ function asDirectory(path: string): string {
   return path.endsWith('/') ? path : `${path}/`;
 }
 
+function buildNativeDownloadHeaders(
+  url: string,
+  extra?: Record<string, string>,
+): Record<string, string> {
+  const headers: Record<string, string> = {
+    'User-Agent':
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148',
+  };
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    if (host.endsWith('bilivideo.com') || host.endsWith('hdslb.com') || host.endsWith('bilibili.com')) {
+      headers.Referer = 'https://www.bilibili.com/';
+    } else if (host.endsWith('kuwo.cn')) {
+      headers.Referer = 'https://www.kuwo.cn/';
+    } else if (host.endsWith('126.net') || host.endsWith('163.com')) {
+      headers.Referer = 'https://music.163.com/';
+    } else if (host.endsWith('qq.com') || host.endsWith('gtimg.cn')) {
+      headers.Referer = 'https://y.qq.com/';
+    }
+  } catch {
+    // Ignore invalid URL.
+  }
+  if (extra) {
+    Object.assign(headers, extra);
+  }
+  return headers;
+}
+
 /**
  * expo-file-system backed LocalFileStore used on Android/iOS. Kept out of the
  * core barrel so Node-based unit tests never import native modules.
@@ -33,14 +61,20 @@ export class ExpoFileStore implements LocalFileStore {
     options: DownloadFileOptions = {},
   ): Promise<DownloadFileResult> {
     if (options.signal?.aborted) throw new Error('Download aborted');
-    const resumable = FileSystem.createDownloadResumable(url, destPath, {}, (data) => {
-      const total =
-        data.totalBytesExpectedToWrite > 0 ? data.totalBytesExpectedToWrite : undefined;
-      options.onProgress?.({
-        receivedBytes: data.totalBytesWritten,
-        totalBytes: total,
-      });
-    });
+    const headers = buildNativeDownloadHeaders(url, options.headers);
+    const resumable = FileSystem.createDownloadResumable(
+      url,
+      destPath,
+      { headers },
+      (data) => {
+        const total =
+          data.totalBytesExpectedToWrite > 0 ? data.totalBytesExpectedToWrite : undefined;
+        options.onProgress?.({
+          receivedBytes: data.totalBytesWritten,
+          totalBytes: total,
+        });
+      },
+    );
     const result = await resumable.downloadAsync();
     if (!result) throw new Error('Download did not complete');
     if (typeof result.status === 'number' && (result.status < 200 || result.status >= 300)) {

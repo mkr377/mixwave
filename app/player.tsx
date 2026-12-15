@@ -4,6 +4,7 @@ import {
   Image,
   Modal,
   PanResponder,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -11,7 +12,7 @@ import {
   View,
   useWindowDimensions,
 } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { BlurView } from 'expo-blur';
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
@@ -42,8 +43,20 @@ import { formatDuration } from '../src/utils/format';
 export default function PlayerScreen(): React.ReactElement {
   const router = useRouter();
   const { colors, isDark } = useTheme();
+  const insets = useSafeAreaInsets();
   const { width, height } = useWindowDimensions();
   const { isDesktop } = useResponsive();
+  const topInset = isDesktop
+    ? spacing.sm
+    : Math.max(insets.top, Platform.OS === 'ios' ? 56 : 16);
+  const bottomInset = isDesktop ? 0 : insets.bottom;
+  const handleClosePlayer = () => {
+    if (router.canGoBack()) {
+      router.back();
+    } else {
+      router.replace('/(tabs)/library');
+    }
+  };
   const coverSize = isDesktop
     ? Math.max(240, Math.min(360, Math.min(width * 0.3, height - 340)))
     : Math.min(width - 88, 300);
@@ -157,12 +170,22 @@ export default function PlayerScreen(): React.ReactElement {
 
   if (!track) {
     return (
-      <SafeAreaView style={[styles.safe, { backgroundColor: colors.bgGrouped }]}>
+      <View
+        style={[
+          styles.safe,
+          {
+            backgroundColor: colors.bgGrouped,
+            paddingTop: topInset,
+            paddingBottom: bottomInset,
+          },
+        ]}
+      >
         <View style={styles.emptyWrap}>
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="返回"
-            onPress={() => router.back()}
+            hitSlop={12}
+            onPress={handleClosePlayer}
             style={[styles.circleButton, { backgroundColor: colors.fillSecondary }]}
           >
             <Ionicons name="chevron-down" size={24} color={colors.label} />
@@ -172,7 +195,7 @@ export default function PlayerScreen(): React.ReactElement {
             暂无正在播放的歌曲
           </Text>
         </View>
-      </SafeAreaView>
+      </View>
     );
   }
 
@@ -511,12 +534,13 @@ export default function PlayerScreen(): React.ReactElement {
         ]}
       />
 
-      <SafeAreaView style={styles.safe} edges={['top', 'bottom']}>
+      <View style={[styles.safe, { paddingTop: topInset, paddingBottom: bottomInset }]}>
         <View style={[styles.header, isDesktop && styles.headerDesktop]}>
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="收起播放页"
-            onPress={() => router.back()}
+            hitSlop={12}
+            onPress={handleClosePlayer}
             style={styles.headerButton}
           >
             <Ionicons name="chevron-down" size={26} color={colors.label} />
@@ -558,7 +582,7 @@ export default function PlayerScreen(): React.ReactElement {
             {lyricsSection}
           </ScrollView>
         )}
-      </SafeAreaView>
+      </View>
 
       <Modal
         visible={showQueue}
