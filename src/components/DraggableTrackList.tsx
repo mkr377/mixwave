@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Animated,
   Easing,
@@ -194,12 +194,29 @@ export function DraggableTrackList({
   const rowHeightsRef = useRef<number[]>([]);
   const draggingIndexRef = useRef<number | null>(null);
   const targetIndexRef = useRef<number | null>(null);
+  const awaitingReorderCommitRef = useRef(false);
   const tracksLenRef = useRef(tracks.length);
   tracksLenRef.current = tracks.length;
   const onReorderRef = useRef(onReorder);
   onReorderRef.current = onReorder;
   const onDragStateChangeRef = useRef(onDragStateChange);
   onDragStateChangeRef.current = onDragStateChange;
+
+  // Reset animated offsets synchronously in the exact same commit that renders
+  // the newly reordered tracks, preventing any flash back to the original slot.
+  useLayoutEffect(() => {
+    if (!awaitingReorderCommitRef.current) return;
+    awaitingReorderCommitRef.current = false;
+    dragTranslateY.stopAnimation();
+    dragTranslateY.setValue(0);
+    const len = shiftAnimsRef.current.length;
+    for (let i = 0; i < len; i += 1) {
+      shiftAnimsRef.current[i].stopAnimation();
+      shiftAnimsRef.current[i].setValue(0);
+      shiftTargetsRef.current[i] = 0;
+    }
+    setDraggingIndex(null);
+  }, [tracks, dragTranslateY]);
 
   const getAvgRowHeight = useCallback((): number => {
     const valid = rowHeightsRef.current.filter((h) => Number.isFinite(h) && h > 20);
@@ -278,14 +295,29 @@ export function DraggableTrackList({
     const to = targetIndexRef.current;
     draggingIndexRef.current = null;
     targetIndexRef.current = null;
-    dragTranslateY.setValue(0);
-    resetAllShifts();
-    setDraggingIndex(null);
     onDragStateChangeRef.current?.(false);
+
     if (from !== null && to !== null && from !== to) {
+      const rowH = getAvgRowHeight();
+      const targetOffset = (to - from) * rowH;
+      dragTranslateY.stopAnimation();
+      dragTranslateY.setValue(targetOffset);
+      awaitingReorderCommitRef.current = true;
       onReorderRef.current(from, to);
+      return;
     }
-  }, [dragTranslateY, resetAllShifts]);
+
+    // No index change: smoothly settle back to 0.
+    Animated.timing(dragTranslateY, {
+      toValue: 0,
+      duration: 120,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: USE_NATIVE_DRIVER,
+    }).start(() => {
+      resetAllShifts();
+      setDraggingIndex(null);
+    });
+  }, [dragTranslateY, getAvgRowHeight, resetAllShifts]);
 
   const handlePinToTop = useCallback((idx: number) => {
     if (idx <= 0) return;
