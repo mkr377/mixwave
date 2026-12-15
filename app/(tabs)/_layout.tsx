@@ -1,5 +1,5 @@
 import React from 'react';
-import { StyleSheet, View } from 'react-native';
+import { Platform, StyleSheet, View } from 'react-native';
 import { Tabs } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { BlurView } from 'expo-blur';
@@ -41,14 +41,19 @@ export default function TabsLayout(): React.ReactElement {
           ? undefined
           : () => (
               <BlurView
-                intensity={65}
+                intensity={Platform.OS === 'ios' ? 38 : 65}
                 tint={isDark ? 'dark' : 'light'}
                 style={[
                   StyleSheet.absoluteFill,
                   {
-                    backgroundColor: isDark
-                      ? 'rgba(28,28,30,0.72)'
-                      : 'rgba(255,255,255,0.72)',
+                    backgroundColor:
+                      Platform.OS === 'ios'
+                        ? isDark
+                          ? 'rgba(28,28,30,0.28)'
+                          : 'rgba(255,255,255,0.24)'
+                        : isDark
+                          ? 'rgba(28,28,30,0.72)'
+                          : 'rgba(255,255,255,0.72)',
                   },
                 ]}
               />

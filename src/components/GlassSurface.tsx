@@ -1,5 +1,5 @@
 import React, { type ReactNode } from 'react';
-import { StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
+import { Platform, StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
 import { BlurView } from 'expo-blur';
 import { useTheme } from '../theme';
 import { radii } from '../theme/tokens';
@@ -26,6 +26,13 @@ export function GlassSurface({
 }: GlassSurfaceProps): React.ReactElement {
   const { colors, isDark } = useTheme();
   const resolvedTint = tint ?? (isDark ? 'dark' : 'light');
+  const isIOS = Platform.OS === 'ios';
+  const resolvedBg = isIOS
+    ? isDark
+      ? 'rgba(28, 28, 30, 0.28)'
+      : 'rgba(255, 255, 255, 0.30)'
+    : colors.glassTint;
+  const resolvedIntensity = isIOS ? Math.min(intensity, 42) : intensity;
   return (
     <View
       style={[
@@ -33,13 +40,13 @@ export function GlassSurface({
         {
           borderRadius,
           borderColor: colors.glassBorder,
-          backgroundColor: colors.glassTint,
+          backgroundColor: resolvedBg,
         },
         style,
       ]}
     >
       <BlurView
-        intensity={intensity}
+        intensity={resolvedIntensity}
         tint={resolvedTint}
         style={StyleSheet.absoluteFill}
         pointerEvents="none"
