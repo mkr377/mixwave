@@ -10,3 +10,4 @@ export * from './DesktopPageShell';
 export * from './CoverImage';
 export * from './TapFeedback';
 export * from './PlayingSpectrum';
+export * from './DraggableTrackList';

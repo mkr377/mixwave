@@ -18,6 +18,7 @@ import type { SourceBinding, UnifiedTrack } from '../../src/core/models';
 import type { PlaylistPlatformInput } from '../../src/core/playlist/PlaylistImporter';
 import {
   CoverImage,
+  DraggableTrackList,
   FeedbackPressable,
   GlassSurface,
   PlayingSpectrum,
@@ -118,6 +119,7 @@ export default function LibraryScreen(): React.ReactElement {
   const [offlineOnly, setOfflineOnly] = useState(false);
   const [libraryQuery, setLibraryQuery] = useState('');
   const [reorderingListKey, setReorderingListKey] = useState<string | null>(null);
+  const [isDraggingReorder, setIsDraggingReorder] = useState(false);
   const [favoritesExpanded, setFavoritesExpanded] = useState(false);
   const [recentExpanded, setRecentExpanded] = useState(false);
   const [expandedPlaylistId, setExpandedPlaylistId] = useState<string | null>(null);
@@ -391,6 +393,34 @@ export default function LibraryScreen(): React.ReactElement {
     const limit = visibleLimits[listKey] ?? 30;
     const shown = tracks.slice(0, limit);
     const remaining = tracks.length - shown.length;
+    if (isReordering && onReorder) {
+      return (
+        <View style={styles.listGroup}>
+          <DraggableTrackList
+            tracks={shown}
+            onReorder={onReorder}
+            onDragStateChange={setIsDraggingReorder}
+          />
+          {remaining > 0 ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`加载更多歌曲，剩余 ${remaining} 首`}
+              onPress={() =>
+                setVisibleLimits((prev) => ({
+                  ...prev,
+                  [listKey]: (prev[listKey] ?? 30) + 50,
+                }))
+              }
+              style={[styles.loadMoreButton, { backgroundColor: colors.fillSecondary }]}
+            >
+              <Text allowFontScaling style={[styles.loadMoreText, { color: colors.accentText }]}>
+                加载更多（剩余 {remaining} 首）
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
+      );
+    }
     return (
       <View style={styles.listGroup}>
         <View style={[styles.listCard, { backgroundColor: colors.bgCell, borderColor: colors.separator }]}>
@@ -401,63 +431,11 @@ export default function LibraryScreen(): React.ReactElement {
               showSourceBadge={false}
               onPress={() => playTrack(track, tracks)}
               isFavorite={favoriteKeySet.has(track.canonicalKey)}
-              onToggleFavorite={isReordering ? undefined : () => toggleFavorite(track)}
+              onToggleFavorite={() => toggleFavorite(track)}
               downloadStatus={downloadStatusMap.get(track.canonicalKey)}
-              onDownload={
-                isReordering
-                  ? undefined
-                  : () => {
-                      getDownloadManager().enqueue(track);
-                    }
-              }
-              trailing={
-                isReordering && onReorder ? (
-                  <View style={styles.reorderActions}>
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={`置顶 ${track.meta.title}`}
-                      disabled={idx === 0}
-                      onPress={() => onReorder(idx, 0)}
-                      style={[styles.reorderBtn, idx === 0 && styles.reorderBtnDisabled]}
-                    >
-                      <Ionicons
-                        name="arrow-up-circle-outline"
-                        size={19}
-                        color={idx === 0 ? colors.label3 : colors.accentText}
-                      />
-                    </Pressable>
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={`上移 ${track.meta.title}`}
-                      disabled={idx === 0}
-                      onPress={() => onReorder(idx, idx - 1)}
-                      style={[styles.reorderBtn, idx === 0 && styles.reorderBtnDisabled]}
-                    >
-                      <Ionicons
-                        name="chevron-up"
-                        size={20}
-                        color={idx === 0 ? colors.label3 : colors.label}
-                      />
-                    </Pressable>
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={`下移 ${track.meta.title}`}
-                      disabled={idx >= tracks.length - 1}
-                      onPress={() => onReorder(idx, idx + 1)}
-                      style={[
-                        styles.reorderBtn,
-                        idx >= tracks.length - 1 && styles.reorderBtnDisabled,
-                      ]}
-                    >
-                      <Ionicons
-                        name="chevron-down"
-                        size={20}
-                        color={idx >= tracks.length - 1 ? colors.label3 : colors.label}
-                      />
-                    </Pressable>
-                  </View>
-                ) : undefined
-              }
+              onDownload={() => {
+                getDownloadManager().enqueue(track);
+              }}
             />
           ))}
         </View>
@@ -584,6 +562,7 @@ export default function LibraryScreen(): React.ReactElement {
   return (
     <SafeAreaView style={[styles.safe, { backgroundColor: colors.bgGrouped }]} edges={['top']}>
       <ScrollView
+        scrollEnabled={!isDraggingReorder}
         contentContainerStyle={[
           styles.content,
           isDesktop && {
