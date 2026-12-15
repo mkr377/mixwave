@@ -1044,6 +1044,7 @@ export default function LibraryScreen(): React.ReactElement {
                             <Ionicons name="play" size={16} color={colors.onAccent} />
                             <Text
                               allowFontScaling
+                              numberOfLines={1}
                               style={[styles.playlistActionText, { color: colors.onAccent }]}
                             >
                               播放全部
@@ -1061,6 +1062,7 @@ export default function LibraryScreen(): React.ReactElement {
                             <Ionicons name="image-outline" size={16} color={colors.label} />
                             <Text
                               allowFontScaling
+                              numberOfLines={1}
                               style={[styles.playlistActionText, { color: colors.label }]}
                             >
                               设封面
@@ -1083,6 +1085,7 @@ export default function LibraryScreen(): React.ReactElement {
                               />
                               <Text
                                 allowFontScaling
+                                numberOfLines={1}
                                 style={[styles.playlistActionText, { color: colors.label }]}
                               >
                                 排序
@@ -1225,19 +1228,26 @@ export default function LibraryScreen(): React.ReactElement {
                     {expanded ? (
                       <View style={styles.playlistBody}>
                         {playlist.tracks.length > 0 ? (
-                          <View style={styles.playlistQuickActions}>
+                          <View
+                            style={[
+                              styles.playlistQuickActions,
+                              !isDesktop && styles.playlistQuickActionsGrid,
+                            ]}
+                          >
                             <Pressable
                               accessibilityRole="button"
                               accessibilityLabel={`播放全部 ${playlist.name}`}
                               onPress={() => playTrack(playlist.tracks[0], playlist.tracks)}
                               style={[
                                 styles.playlistActionBtn,
+                                !isDesktop && styles.playlistActionBtnGrid,
                                 { backgroundColor: colors.accentFill },
                               ]}
                             >
                               <Ionicons name="play" size={16} color={colors.onAccent} />
                               <Text
                                 allowFontScaling
+                                numberOfLines={1}
                                 style={[styles.playlistActionText, { color: colors.onAccent }]}
                               >
                                 播放全部
@@ -1251,12 +1261,14 @@ export default function LibraryScreen(): React.ReactElement {
                               }
                               style={[
                                 styles.playlistActionBtn,
+                                !isDesktop && styles.playlistActionBtnGrid,
                                 { backgroundColor: colors.fillSecondary },
                               ]}
                             >
                               <Ionicons name="heart" size={16} color={colors.accentText} />
                               <Text
                                 allowFontScaling
+                                numberOfLines={1}
                                 style={[styles.playlistActionText, { color: colors.label }]}
                               >
                                 全部喜欢
@@ -1270,12 +1282,14 @@ export default function LibraryScreen(): React.ReactElement {
                               }
                               style={[
                                 styles.playlistActionBtn,
+                                !isDesktop && styles.playlistActionBtnGrid,
                                 { backgroundColor: colors.fillSecondary },
                               ]}
                             >
                               <Ionicons name="image-outline" size={16} color={colors.label} />
                               <Text
                                 allowFontScaling
+                                numberOfLines={1}
                                 style={[styles.playlistActionText, { color: colors.label }]}
                               >
                                 设封面
@@ -1290,6 +1304,7 @@ export default function LibraryScreen(): React.ReactElement {
                                 }
                                 style={[
                                   styles.playlistActionBtn,
+                                  !isDesktop && styles.playlistActionBtnGrid,
                                   { backgroundColor: colors.fillSecondary },
                                 ]}
                               >
@@ -1300,6 +1315,7 @@ export default function LibraryScreen(): React.ReactElement {
                                 />
                                 <Text
                                   allowFontScaling
+                                  numberOfLines={1}
                                   style={[styles.playlistActionText, { color: colors.label }]}
                                 >
                                   排序
@@ -2210,15 +2226,22 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     gap: spacing.sm,
   },
+  playlistQuickActionsGrid: {
+    flexWrap: 'wrap',
+  },
   playlistActionBtn: {
     flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 6,
-    minHeight: 42,
+    gap: 5,
+    minHeight: 40,
     borderRadius: radii.md,
-    paddingHorizontal: spacing.md,
+    paddingHorizontal: spacing.sm,
+  },
+  playlistActionBtnGrid: {
+    flexBasis: '47%',
+    flexGrow: 1,
   },
   playlistActionText: {
     ...typeScale.footnote,
