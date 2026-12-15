@@ -69,7 +69,7 @@ export function MiniPlayer({ style }: MiniPlayerProps): React.ReactElement | nul
     durationMs > 0 ? Math.max(0, Math.min(1, positionMs / durationMs)) : 0;
 
   return (
-    <GlassSurface style={[styles.container, style]} borderRadius={radii.lg}>
+    <GlassSurface style={[styles.container, style]} borderRadius={radii.lg} blurOnAndroid>
       <View style={styles.row}>
         <Pressable
           accessibilityRole="button"

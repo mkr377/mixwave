@@ -11,6 +11,8 @@ export interface GlassSurfaceProps {
   borderRadius?: number;
   /** Force a tint instead of following the active color scheme. */
   tint?: 'light' | 'dark' | 'default';
+  /** Enable native real-time blur on Android (safe only for top-level floating overlays, not scrollable cards). */
+  blurOnAndroid?: boolean;
 }
 
 /**
@@ -23,21 +25,27 @@ export function GlassSurface({
   intensity = 55,
   borderRadius = radii.lg,
   tint,
+  blurOnAndroid = false,
 }: GlassSurfaceProps): React.ReactElement {
   const { colors, isDark } = useTheme();
   const resolvedTint = tint ?? (isDark ? 'dark' : 'light');
   const isIOS = Platform.OS === 'ios';
   const isAndroid = Platform.OS === 'android';
+  const useAndroidBlur = isAndroid && blurOnAndroid;
   const resolvedBg = isIOS
     ? isDark
       ? 'rgba(28, 28, 30, 0.28)'
       : 'rgba(255, 255, 255, 0.30)'
-    : isAndroid
+    : useAndroidBlur
       ? isDark
-        ? 'rgba(28, 28, 30, 0.86)'
-        : 'rgba(255, 255, 255, 0.84)'
-      : colors.glassTint;
-  const resolvedIntensity = isIOS ? Math.min(intensity, 42) : intensity;
+        ? 'rgba(28, 28, 30, 0.42)'
+        : 'rgba(255, 255, 255, 0.45)'
+      : isAndroid
+        ? isDark
+          ? 'rgba(28, 28, 30, 0.88)'
+          : 'rgba(255, 255, 255, 0.88)'
+        : colors.glassTint;
+  const resolvedIntensity = isIOS ? Math.min(intensity, 42) : useAndroidBlur ? 26 : intensity;
   return (
     <View
       style={[
@@ -50,10 +58,11 @@ export function GlassSurface({
         style,
       ]}
     >
-      {!isAndroid ? (
+      {!isAndroid || useAndroidBlur ? (
         <BlurView
           intensity={resolvedIntensity}
           tint={resolvedTint}
+          experimentalBlurMethod={useAndroidBlur ? 'dimezisBlurView' : undefined}
           style={StyleSheet.absoluteFill}
           pointerEvents="none"
         />
