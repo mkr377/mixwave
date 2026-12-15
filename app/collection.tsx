@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -17,11 +17,19 @@ import {
   type DiscoverCollection,
   type DiscoverCollectionSource,
 } from '../src/core/playlist/DiscoverCatalog';
-import { CoverImage, DesktopPageShell, MiniPlayer, TrackRow } from '../src/components';
+import {
+  CoverImage,
+  DesktopPageShell,
+  LocatePlayingButton,
+  MiniPlayer,
+  TrackRow,
+  useScrollLocateVisibility,
+} from '../src/components';
 import { useResponsive, useTheme } from '../src/theme';
 import { radii, spacing, typeScale, touchTarget } from '../src/theme/tokens';
 import { useLibraryStore } from '../src/store/libraryStore';
 import { useDownloadStore } from '../src/store/downloadStore';
+import { usePlayerStore } from '../src/store/playerStore';
 import { useSyncStore } from '../src/store/syncStore';
 import { playTrack } from '../src/services/playbackService';
 import { getDownloadManager } from '../src/services/downloadService';
@@ -44,6 +52,10 @@ export default function CollectionScreen(): React.ReactElement {
   const addFavorites = useLibraryStore((s) => s.addFavorites);
   const importPlaylist = useLibraryStore((s) => s.importPlaylist);
   const downloadRecords = useDownloadStore((s) => s.records);
+  const currentTrack = usePlayerStore((s) => s.currentTrack);
+  const scrollRef = useRef<ScrollView>(null);
+  const listYRef = useRef(0);
+  const { visible: locateVisible, notifyScroll } = useScrollLocateVisibility(2400);
 
   const source = (params.source as DiscoverCollectionSource) || 'netease-chart';
   const sourceId = typeof params.sourceId === 'string' ? params.sourceId : '';
@@ -123,6 +135,30 @@ export default function CollectionScreen(): React.ReactElement {
   };
 
   const coverUri = collection.coverUrl ?? tracks.find((t) => Boolean(t.meta.coverUrl))?.meta.coverUrl;
+  const currentTrackIndex = React.useMemo(
+    () =>
+      currentTrack
+        ? tracks.findIndex((t) => t.canonicalKey === currentTrack.canonicalKey)
+        : -1,
+    [currentTrack, tracks],
+  );
+
+  const handleLocateCurrentTrack = () => {
+    if (currentTrackIndex < 0) return;
+    const needsExpand = currentTrackIndex >= visibleCount;
+    if (needsExpand) {
+      setVisibleCount(currentTrackIndex + 20);
+    }
+    const doScroll = () => {
+      const targetY = Math.max(0, listYRef.current + currentTrackIndex * 64 - 120);
+      scrollRef.current?.scrollTo({ y: targetY, animated: true });
+    };
+    if (needsExpand) {
+      setTimeout(doScroll, 80);
+    } else {
+      doScroll();
+    }
+  };
 
   return (
     <DesktopPageShell activeKey="discover">
@@ -143,6 +179,10 @@ export default function CollectionScreen(): React.ReactElement {
       </View>
 
       <ScrollView
+        ref={scrollRef}
+        onScroll={notifyScroll}
+        onScrollBeginDrag={notifyScroll}
+        scrollEventThrottle={100}
         contentContainerStyle={[
           styles.content,
           isDesktop && {
@@ -294,7 +334,12 @@ export default function CollectionScreen(): React.ReactElement {
             </Text>
           </View>
         ) : (
-          <View style={styles.listWrap}>
+          <View
+            style={styles.listWrap}
+            onLayout={(e) => {
+              listYRef.current = e.nativeEvent.layout.y;
+            }}
+          >
             <View style={[styles.listCard, { backgroundColor: colors.bgCell, borderColor: colors.separator }]}>
               {tracks.slice(0, visibleCount).map((track, idx) => (
                 <TrackRow
@@ -374,6 +419,13 @@ export default function CollectionScreen(): React.ReactElement {
           <MiniPlayer />
         </View>
       ) : null}
+
+      <LocatePlayingButton
+        visible={currentTrackIndex >= 0 && locateVisible}
+        onPress={handleLocateCurrentTrack}
+        bottomOffset={isDesktop ? 28 : 112}
+        rightOffset={isDesktop ? 28 : 18}
+      />
     </SafeAreaView>
     </DesktopPageShell>
   );

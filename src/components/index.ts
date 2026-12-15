@@ -11,3 +11,4 @@ export * from './CoverImage';
 export * from './TapFeedback';
 export * from './PlayingSpectrum';
 export * from './DraggableTrackList';
+export * from './LocatePlayingButton';

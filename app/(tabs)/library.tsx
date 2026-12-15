@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -21,8 +21,10 @@ import {
   DraggableTrackList,
   FeedbackPressable,
   GlassSurface,
+  LocatePlayingButton,
   PlayingSpectrum,
   TrackRow,
+  useScrollLocateVisibility,
 } from '../../src/components';
 import { useResponsive, useTheme } from '../../src/theme';
 import { radii, spacing, typeScale, touchTarget } from '../../src/theme/tokens';
@@ -120,6 +122,10 @@ export default function LibraryScreen(): React.ReactElement {
   const [libraryQuery, setLibraryQuery] = useState('');
   const [reorderingListKey, setReorderingListKey] = useState<string | null>(null);
   const [isDraggingReorder, setIsDraggingReorder] = useState(false);
+  const scrollRef = useRef<ScrollView>(null);
+  const sectionYRef = useRef<Record<string, number>>({});
+  const playlistCardYRef = useRef<Record<string, number>>({});
+  const { visible: locateVisible, notifyScroll } = useScrollLocateVisibility(2400);
   const [favoritesExpanded, setFavoritesExpanded] = useState(false);
   const [recentExpanded, setRecentExpanded] = useState(false);
   const [expandedPlaylistId, setExpandedPlaylistId] = useState<string | null>(null);
@@ -559,10 +565,141 @@ export default function LibraryScreen(): React.ReactElement {
     if (next === 'recent') setRecentExpanded(true);
   };
 
+  const currentTrackLocation = useMemo(() => {
+    const key = currentTrack?.canonicalKey;
+    if (!key) return null;
+
+    // Prefer already-expanded visible sections first.
+    if (showFavorites && (isSearchingLibrary || favoritesExpanded)) {
+      const idx = visibleFavorites.findIndex((t) => t.canonicalKey === key);
+      if (idx >= 0) return { listKey: 'favorites', kind: 'favorites' as const, index: idx };
+    }
+    if (showPlaylists) {
+      for (const p of visiblePlaylists) {
+        if (isSearchingLibrary || expandedPlaylistId === p.id) {
+          const idx = p.tracks.findIndex((t) => t.canonicalKey === key);
+          if (idx >= 0) {
+            return {
+              listKey: `pl:${p.id}`,
+              kind: 'playlist' as const,
+              playlistId: p.id,
+              index: idx,
+            };
+          }
+        }
+      }
+    }
+    if (showDownloads) {
+      const idx = visibleDownloads.findIndex((r) => r.canonicalKey === key);
+      if (idx >= 0) return { listKey: 'downloads', kind: 'downloads' as const, index: idx };
+    }
+    if (showRecent && (isSearchingLibrary || recentExpanded)) {
+      const idx = visibleRecent.findIndex((t) => t.canonicalKey === key);
+      if (idx >= 0) return { listKey: 'recent', kind: 'recent' as const, index: idx };
+    }
+
+    // Fallback: locate in any collapsed visible section.
+    if (showFavorites) {
+      const idx = visibleFavorites.findIndex((t) => t.canonicalKey === key);
+      if (idx >= 0) return { listKey: 'favorites', kind: 'favorites' as const, index: idx };
+    }
+    if (showPlaylists) {
+      for (const p of visiblePlaylists) {
+        const idx = p.tracks.findIndex((t) => t.canonicalKey === key);
+        if (idx >= 0) {
+          return {
+            listKey: `pl:${p.id}`,
+            kind: 'playlist' as const,
+            playlistId: p.id,
+            index: idx,
+          };
+        }
+      }
+    }
+    if (showRecent) {
+      const idx = visibleRecent.findIndex((t) => t.canonicalKey === key);
+      if (idx >= 0) return { listKey: 'recent', kind: 'recent' as const, index: idx };
+    }
+    return null;
+  }, [
+    currentTrack?.canonicalKey,
+    expandedPlaylistId,
+    favoritesExpanded,
+    isSearchingLibrary,
+    recentExpanded,
+    showDownloads,
+    showFavorites,
+    showPlaylists,
+    showRecent,
+    visibleDownloads,
+    visibleFavorites,
+    visiblePlaylists,
+    visibleRecent,
+  ]);
+
+  const handleLocateCurrentTrack = () => {
+    if (!currentTrackLocation) return;
+    let needsDelay = false;
+
+    if (currentTrackLocation.kind === 'favorites' && !favoritesExpanded) {
+      setFavoritesExpanded(true);
+      needsDelay = true;
+    } else if (
+      currentTrackLocation.kind === 'playlist' &&
+      currentTrackLocation.playlistId &&
+      expandedPlaylistId !== currentTrackLocation.playlistId
+    ) {
+      setExpandedPlaylistId(currentTrackLocation.playlistId);
+      needsDelay = true;
+    } else if (currentTrackLocation.kind === 'recent' && !recentExpanded) {
+      setRecentExpanded(true);
+      needsDelay = true;
+    }
+
+    const curLimit = visibleLimits[currentTrackLocation.listKey] ?? 30;
+    if (currentTrackLocation.index >= curLimit) {
+      setVisibleLimits((prev) => ({
+        ...prev,
+        [currentTrackLocation.listKey]: currentTrackLocation.index + 20,
+      }));
+      needsDelay = true;
+    }
+
+    const doScroll = () => {
+      const rowHeight = currentTrackLocation.kind === 'downloads' ? 68 : 64;
+      let baseY = 0;
+      let headerOffset = 156;
+      if (currentTrackLocation.kind === 'favorites') {
+        baseY = sectionYRef.current.favorites ?? 0;
+      } else if (currentTrackLocation.kind === 'playlist' && currentTrackLocation.playlistId) {
+        baseY =
+          (sectionYRef.current.playlists ?? 0) +
+          (playlistCardYRef.current[currentTrackLocation.playlistId] ?? 0);
+      } else if (currentTrackLocation.kind === 'downloads') {
+        baseY = sectionYRef.current.downloads ?? 0;
+        headerOffset = 44;
+      } else if (currentTrackLocation.kind === 'recent') {
+        baseY = sectionYRef.current.recent ?? 0;
+      }
+      const targetY = Math.max(0, baseY + headerOffset + currentTrackLocation.index * rowHeight - 120);
+      scrollRef.current?.scrollTo({ y: targetY, animated: true });
+    };
+
+    if (needsDelay) {
+      setTimeout(doScroll, 90);
+    } else {
+      doScroll();
+    }
+  };
+
   return (
     <SafeAreaView style={[styles.safe, { backgroundColor: colors.bgGrouped }]} edges={['top']}>
       <ScrollView
+        ref={scrollRef}
         scrollEnabled={!isDraggingReorder}
+        onScroll={notifyScroll}
+        onScrollBeginDrag={notifyScroll}
+        scrollEventThrottle={100}
         contentContainerStyle={[
           styles.content,
           isDesktop && {
@@ -833,7 +970,12 @@ export default function LibraryScreen(): React.ReactElement {
         ) : null}
 
         {showFavorites ? (
-          <View style={styles.section}>
+          <View
+            style={styles.section}
+            onLayout={(e) => {
+              sectionYRef.current.favorites = e.nativeEvent.layout.y;
+            }}
+          >
             <View style={styles.sectionHeader}>
               <Text allowFontScaling style={[styles.sectionTitle, { color: colors.label }]}>
                 我喜欢的音乐
@@ -1000,7 +1142,12 @@ export default function LibraryScreen(): React.ReactElement {
         ) : null}
 
         {showPlaylists ? (
-          <View style={styles.section}>
+          <View
+            style={styles.section}
+            onLayout={(e) => {
+              sectionYRef.current.playlists = e.nativeEvent.layout.y;
+            }}
+          >
             <View style={styles.sectionHeader}>
               <Text allowFontScaling style={[styles.sectionTitle, { color: colors.label }]}>
                 我的歌单
@@ -1043,8 +1190,13 @@ export default function LibraryScreen(): React.ReactElement {
                 const trackCovers = collectTrackCovers(playlist.tracks);
                 const displayCover = playlist.coverUrl ?? trackCovers[0];
                 return (
-                  <GlassSurface
+                  <View
                     key={playlist.id}
+                    onLayout={(e) => {
+                      playlistCardYRef.current[playlist.id] = e.nativeEvent.layout.y;
+                    }}
+                  >
+                  <GlassSurface
                     style={styles.playlistCard}
                     borderRadius={radii.lg}
                   >
@@ -1265,6 +1417,7 @@ export default function LibraryScreen(): React.ReactElement {
                       </View>
                     ) : null}
                   </GlassSurface>
+                  </View>
                 );
               })
             )}
@@ -1272,7 +1425,12 @@ export default function LibraryScreen(): React.ReactElement {
         ) : null}
 
         {showDownloads ? (
-          <View style={styles.section}>
+          <View
+            style={styles.section}
+            onLayout={(e) => {
+              sectionYRef.current.downloads = e.nativeEvent.layout.y;
+            }}
+          >
             <View style={styles.sectionHeader}>
               <Text allowFontScaling style={[styles.sectionTitle, { color: colors.label }]}>
                 本地下载
@@ -1413,7 +1571,12 @@ export default function LibraryScreen(): React.ReactElement {
         ) : null}
 
         {showRecent ? (
-          <View style={styles.section}>
+          <View
+            style={styles.section}
+            onLayout={(e) => {
+              sectionYRef.current.recent = e.nativeEvent.layout.y;
+            }}
+          >
             <View style={styles.sectionHeader}>
               <Text allowFontScaling style={[styles.sectionTitle, { color: colors.label }]}>
                 最近播放
@@ -1793,6 +1956,12 @@ export default function LibraryScreen(): React.ReactElement {
           </View>
         </View>
       </Modal>
+      <LocatePlayingButton
+        visible={Boolean(currentTrackLocation) && locateVisible && !isDraggingReorder}
+        onPress={handleLocateCurrentTrack}
+        bottomOffset={isDesktop ? 28 : 148}
+        rightOffset={isDesktop ? 28 : 18}
+      />
     </SafeAreaView>
   );
 }
