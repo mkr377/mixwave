@@ -420,7 +420,7 @@ export default function PlayerScreen(): React.ReactElement {
             size={24}
             color={
               downloadStatus === 'completed'
-                ? colors.success
+                ? colors.accentText
                 : downloadStatus === 'failed'
                   ? colors.danger
                   : colors.label
