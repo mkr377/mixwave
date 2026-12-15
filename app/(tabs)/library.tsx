@@ -414,7 +414,7 @@ export default function LibraryScreen(): React.ReactElement {
               onPress={() =>
                 setVisibleLimits((prev) => ({
                   ...prev,
-                  [listKey]: (prev[listKey] ?? 30) + 50,
+                  [listKey]: (prev[listKey] ?? 30) + 200,
                 }))
               }
               style={[styles.loadMoreButton, { backgroundColor: colors.fillSecondary }]}
@@ -452,7 +452,7 @@ export default function LibraryScreen(): React.ReactElement {
             onPress={() =>
               setVisibleLimits((prev) => ({
                 ...prev,
-                [listKey]: (prev[listKey] ?? 30) + 50,
+                [listKey]: (prev[listKey] ?? 30) + 200,
               }))
             }
             style={[styles.loadMoreButton, { backgroundColor: colors.fillSecondary }]}

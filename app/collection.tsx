@@ -361,7 +361,7 @@ export default function CollectionScreen(): React.ReactElement {
                 accessibilityRole="button"
                 accessibilityLabel="加载更多歌曲"
                 onPress={() => {
-                  const nextLimit = visibleCount + 50;
+                  const nextLimit = visibleCount + 200;
                   setVisibleCount(nextLimit);
                   // Lazily enrich Kuwo covers for newly revealed tracks.
                   const toEnrich = tracks
