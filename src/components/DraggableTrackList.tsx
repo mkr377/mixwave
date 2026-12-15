@@ -2,13 +2,16 @@ import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from '
 import {
   Animated,
   Easing,
+  Modal,
   PanResponder,
   Platform,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
   View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import type { UnifiedTrack } from '../core/models';
 import { useTheme } from '../theme';
@@ -17,11 +20,14 @@ import { CoverImage } from './CoverImage';
 
 const DEFAULT_ROW_HEIGHT = 64;
 const USE_NATIVE_DRIVER = Platform.OS !== 'web';
+const LONG_PRESS_ACTIVATE_MS = Platform.OS === 'web' ? 0 : 150;
 
-export interface DraggableTrackListProps {
+export interface ReorderTracksModalProps {
+  visible: boolean;
+  title: string;
   tracks: UnifiedTrack[];
   onReorder: (fromIndex: number, toIndex: number) => void;
-  onDragStateChange?: (dragging: boolean) => void;
+  onClose: () => void;
 }
 
 interface DraggableRowProps {
@@ -30,7 +36,8 @@ interface DraggableRowProps {
   isActive: boolean;
   translateY: Animated.Value;
   onRowLayout: (index: number, height: number) => void;
-  onDragStart: (index: number) => void;
+  onPrepareGrab: (index: number) => void;
+  onCancelGrab: () => void;
   onDragMove: (dy: number) => void;
   onDragEnd: () => void;
   onPinToTop: (index: number) => void;
@@ -42,35 +49,63 @@ const DraggableRow = React.memo(function DraggableRow({
   isActive,
   translateY,
   onRowLayout,
-  onDragStart,
+  onPrepareGrab,
+  onCancelGrab,
   onDragMove,
   onDragEnd,
   onPinToTop,
 }: DraggableRowProps): React.ReactElement {
   const { colors } = useTheme();
-  const callbacksRef = useRef({ onDragStart, onDragMove, onDragEnd, index });
-  callbacksRef.current = { onDragStart, onDragMove, onDragEnd, index };
+  const stateRef = useRef({
+    index,
+    isActive,
+    onPrepareGrab,
+    onCancelGrab,
+    onDragMove,
+    onDragEnd,
+  });
+  stateRef.current = {
+    index,
+    isActive,
+    onPrepareGrab,
+    onCancelGrab,
+    onDragMove,
+    onDragEnd,
+  };
 
   const panResponder = useMemo(
     () =>
       PanResponder.create({
         onStartShouldSetPanResponder: () => true,
-        onStartShouldSetPanResponderCapture: () => true,
-        onMoveShouldSetPanResponder: () => true,
-        onMoveShouldSetPanResponderCapture: () => true,
-        onPanResponderTerminationRequest: () => false,
-        onShouldBlockNativeResponder: () => true,
+        onMoveShouldSetPanResponder: (_evt, g) =>
+          stateRef.current.isActive || Math.abs(g.dy) > 2,
+        onPanResponderTerminationRequest: () => !stateRef.current.isActive,
         onPanResponderGrant: () => {
-          callbacksRef.current.onDragStart(callbacksRef.current.index);
+          stateRef.current.onPrepareGrab(stateRef.current.index);
         },
         onPanResponderMove: (_evt, gestureState) => {
-          callbacksRef.current.onDragMove(gestureState.dy);
+          if (!stateRef.current.isActive) {
+            // If finger moves significantly before long-press activates, cancel grab so scrolling stays smooth.
+            if (Math.abs(gestureState.dy) > 8 || Math.abs(gestureState.dx) > 8) {
+              stateRef.current.onCancelGrab();
+            }
+            return;
+          }
+          stateRef.current.onDragMove(gestureState.dy);
         },
         onPanResponderRelease: () => {
-          callbacksRef.current.onDragEnd();
+          if (stateRef.current.isActive) {
+            stateRef.current.onDragEnd();
+          } else {
+            stateRef.current.onCancelGrab();
+          }
         },
         onPanResponderTerminate: () => {
-          callbacksRef.current.onDragEnd();
+          if (stateRef.current.isActive) {
+            stateRef.current.onDragEnd();
+          } else {
+            stateRef.current.onCancelGrab();
+          }
         },
       }),
     [],
@@ -151,12 +186,8 @@ const DraggableRow = React.memo(function DraggableRow({
 
       <View
         {...panResponder.panHandlers}
-        onTouchStart={() => {
-          // Synchronously lock parent ScrollView before Android native scroll interception.
-          callbacksRef.current.onDragStart(callbacksRef.current.index);
-        }}
         accessibilityRole="adjustable"
-        accessibilityLabel={`拖动调整 ${track.meta.title} 的顺序`}
+        accessibilityLabel={`长按并拖动调整 ${track.meta.title} 的顺序`}
         style={[
           styles.dragHandle,
           Platform.OS === 'web'
@@ -175,22 +206,22 @@ const DraggableRow = React.memo(function DraggableRow({
 });
 
 /**
- * Smooth cross-platform drag-to-reorder track list:
- * - Zero React re-renders while dragging.
- * - Neighboring rows smoothly slide out of the way via per-row Animated.Values
- *   using native driver on iOS/Android.
- * - Includes one-tap pin-to-top action on every row.
+ * Dedicated full-screen modal for smooth drag-to-reorder on Android Fabric,
+ * iOS, and Desktop Web. Isolates scrolling from the heavy LibraryScreen and
+ * locks ScrollView cleanly via React prop once a row is grabbed.
  */
-export function DraggableTrackList({
+export function ReorderTracksModal({
+  visible,
+  title,
   tracks,
   onReorder,
-  onDragStateChange,
-}: DraggableTrackListProps): React.ReactElement {
+  onClose,
+}: ReorderTracksModalProps): React.ReactElement {
   const { colors } = useTheme();
+  const insets = useSafeAreaInsets();
   const [draggingIndex, setDraggingIndex] = useState<number | null>(null);
   const dragTranslateY = useRef(new Animated.Value(0)).current;
 
-  // Per-slot shift animations for non-dragged rows.
   const shiftAnimsRef = useRef<Animated.Value[]>([]);
   const shiftTargetsRef = useRef<number[]>([]);
   while (shiftAnimsRef.current.length < tracks.length) {
@@ -198,6 +229,7 @@ export function DraggableTrackList({
     shiftTargetsRef.current.push(0);
   }
 
+  const grabTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const rowHeightsRef = useRef<number[]>([]);
   const draggingIndexRef = useRef<number | null>(null);
   const targetIndexRef = useRef<number | null>(null);
@@ -206,29 +238,12 @@ export function DraggableTrackList({
   tracksLenRef.current = tracks.length;
   const onReorderRef = useRef(onReorder);
   onReorderRef.current = onReorder;
-  const onDragStateChangeRef = useRef(onDragStateChange);
-  onDragStateChangeRef.current = onDragStateChange;
 
-  // Reset animated offsets synchronously in the exact same commit that renders
-  // the newly reordered tracks, preventing any flash back to the original slot.
-  useLayoutEffect(() => {
-    if (!awaitingReorderCommitRef.current) return;
-    awaitingReorderCommitRef.current = false;
-    dragTranslateY.stopAnimation();
-    dragTranslateY.setValue(0);
-    const len = shiftAnimsRef.current.length;
-    for (let i = 0; i < len; i += 1) {
-      shiftAnimsRef.current[i].stopAnimation();
-      shiftAnimsRef.current[i].setValue(0);
-      shiftTargetsRef.current[i] = 0;
+  const clearGrabTimer = useCallback(() => {
+    if (grabTimerRef.current) {
+      clearTimeout(grabTimerRef.current);
+      grabTimerRef.current = null;
     }
-    setDraggingIndex(null);
-  }, [tracks, dragTranslateY]);
-
-  const getAvgRowHeight = useCallback((): number => {
-    const valid = rowHeightsRef.current.filter((h) => Number.isFinite(h) && h > 20);
-    if (valid.length === 0) return DEFAULT_ROW_HEIGHT;
-    return valid.reduce((a, b) => a + b, 0) / valid.length;
   }, []);
 
   const resetAllShifts = useCallback(() => {
@@ -238,6 +253,21 @@ export function DraggableTrackList({
       shiftAnimsRef.current[i].setValue(0);
       shiftTargetsRef.current[i] = 0;
     }
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!awaitingReorderCommitRef.current) return;
+    awaitingReorderCommitRef.current = false;
+    dragTranslateY.stopAnimation();
+    dragTranslateY.setValue(0);
+    resetAllShifts();
+    setDraggingIndex(null);
+  }, [tracks, dragTranslateY, resetAllShifts]);
+
+  const getAvgRowHeight = useCallback((): number => {
+    const valid = rowHeightsRef.current.filter((h) => Number.isFinite(h) && h > 20);
+    if (valid.length === 0) return DEFAULT_ROW_HEIGHT;
+    return valid.reduce((a, b) => a + b, 0) / valid.length;
   }, []);
 
   const animateNeighbors = useCallback(
@@ -265,22 +295,39 @@ export function DraggableTrackList({
     [],
   );
 
-  const handleRowLayout = useCallback((idx: number, height: number) => {
-    rowHeightsRef.current[idx] = height;
-  }, []);
-
-  const handleDragStart = useCallback(
+  const activateGrab = useCallback(
     (idx: number) => {
-      if (draggingIndexRef.current === idx) return;
       resetAllShifts();
       draggingIndexRef.current = idx;
       targetIndexRef.current = idx;
       dragTranslateY.setValue(0);
       setDraggingIndex(idx);
-      onDragStateChangeRef.current?.(true);
     },
     [dragTranslateY, resetAllShifts],
   );
+
+  const handlePrepareGrab = useCallback(
+    (idx: number) => {
+      clearGrabTimer();
+      if (LONG_PRESS_ACTIVATE_MS <= 0) {
+        activateGrab(idx);
+        return;
+      }
+      grabTimerRef.current = setTimeout(() => {
+        grabTimerRef.current = null;
+        activateGrab(idx);
+      }, LONG_PRESS_ACTIVATE_MS);
+    },
+    [activateGrab, clearGrabTimer],
+  );
+
+  const handleCancelGrab = useCallback(() => {
+    clearGrabTimer();
+  }, [clearGrabTimer]);
+
+  const handleRowLayout = useCallback((idx: number, height: number) => {
+    rowHeightsRef.current[idx] = height;
+  }, []);
 
   const handleDragMove = useCallback(
     (dy: number) => {
@@ -299,11 +346,11 @@ export function DraggableTrackList({
   );
 
   const handleDragEnd = useCallback(() => {
+    clearGrabTimer();
     const from = draggingIndexRef.current;
     const to = targetIndexRef.current;
     draggingIndexRef.current = null;
     targetIndexRef.current = null;
-    onDragStateChangeRef.current?.(false);
 
     if (from !== null && to !== null && from !== to) {
       const rowH = getAvgRowHeight();
@@ -315,7 +362,6 @@ export function DraggableTrackList({
       return;
     }
 
-    // No index change: smoothly settle back to 0.
     Animated.timing(dragTranslateY, {
       toValue: 0,
       duration: 120,
@@ -325,65 +371,136 @@ export function DraggableTrackList({
       resetAllShifts();
       setDraggingIndex(null);
     });
-  }, [dragTranslateY, getAvgRowHeight, resetAllShifts]);
+  }, [clearGrabTimer, dragTranslateY, getAvgRowHeight, resetAllShifts]);
 
   const handlePinToTop = useCallback((idx: number) => {
     if (idx <= 0) return;
     onReorderRef.current(idx, 0);
   }, []);
 
-  return (
-    <View
-      style={[
-        styles.container,
-        { backgroundColor: colors.bgCell, borderColor: colors.separator },
-      ]}
-    >
-      <View style={[styles.hintBar, { borderBottomColor: colors.separator }]}>
-        <Ionicons name="hand-left-outline" size={14} color={colors.accentText} />
-        <Text allowFontScaling style={[styles.hintText, { color: colors.label2 }]}>
-          按住三横杠上下拖动排序，点击箭头可一键置顶
-        </Text>
-      </View>
+  const topPad = Math.max(insets.top, Platform.OS === 'ios' ? 54 : 16);
 
-      {tracks.map((track, idx) => {
-        const isActive = draggingIndex === idx;
-        return (
-          <DraggableRow
-            key={track.canonicalKey}
-            track={track}
-            index={idx}
-            isActive={isActive}
-            translateY={isActive ? dragTranslateY : shiftAnimsRef.current[idx]}
-            onRowLayout={handleRowLayout}
-            onDragStart={handleDragStart}
-            onDragMove={handleDragMove}
-            onDragEnd={handleDragEnd}
-            onPinToTop={handlePinToTop}
-          />
-        );
-      })}
-    </View>
+  return (
+    <Modal
+      visible={visible}
+      animationType="slide"
+      presentationStyle="fullScreen"
+      onRequestClose={onClose}
+    >
+      <View
+        style={[
+          styles.modalRoot,
+          {
+            backgroundColor: colors.bgGrouped,
+            paddingTop: topPad,
+            paddingBottom: insets.bottom,
+          },
+        ]}
+      >
+        <View style={[styles.topBar, { borderBottomColor: colors.separator }]}>
+          <View style={styles.topBarLeft}>
+            <Text allowFontScaling numberOfLines={1} style={[styles.topTitle, { color: colors.label }]}>
+              排序 · {title}
+            </Text>
+            <Text allowFontScaling style={[styles.topSub, { color: colors.label2 }]}>
+              {Platform.OS === 'web'
+                ? '按住三横杠上下拖动，点箭头一键置顶'
+                : '按住三横杠微停片刻浮起后上下拖动，点箭头一键置顶'}
+            </Text>
+          </View>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="完成排序"
+            onPress={() => {
+              clearGrabTimer();
+              resetAllShifts();
+              setDraggingIndex(null);
+              onClose();
+            }}
+            style={[styles.doneBtn, { backgroundColor: colors.accentFill }]}
+          >
+            <Text allowFontScaling style={[styles.doneBtnText, { color: colors.onAccent }]}>
+              完成
+            </Text>
+          </Pressable>
+        </View>
+
+        <ScrollView
+          scrollEnabled={draggingIndex === null}
+          showsVerticalScrollIndicator
+          contentContainerStyle={styles.scrollContent}
+        >
+          <View
+            style={[
+              styles.listCard,
+              { backgroundColor: colors.bgCell, borderColor: colors.separator },
+            ]}
+          >
+            {tracks.map((track, idx) => {
+              const isActive = draggingIndex === idx;
+              return (
+                <DraggableRow
+                  key={track.canonicalKey}
+                  track={track}
+                  index={idx}
+                  isActive={isActive}
+                  translateY={isActive ? dragTranslateY : shiftAnimsRef.current[idx]}
+                  onRowLayout={handleRowLayout}
+                  onPrepareGrab={handlePrepareGrab}
+                  onCancelGrab={handleCancelGrab}
+                  onDragMove={handleDragMove}
+                  onDragEnd={handleDragEnd}
+                  onPinToTop={handlePinToTop}
+                />
+              );
+            })}
+          </View>
+        </ScrollView>
+      </View>
+    </Modal>
   );
 }
 
 const styles = StyleSheet.create({
-  container: {
-    position: 'relative',
+  modalRoot: {
+    flex: 1,
+  },
+  topBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.md,
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.md,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  topBarLeft: {
+    flex: 1,
+    gap: 2,
+  },
+  topTitle: {
+    ...typeScale.headline,
+  },
+  topSub: {
+    ...typeScale.caption1,
+  },
+  doneBtn: {
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.xs + 2,
+    borderRadius: 999,
+  },
+  doneBtnText: {
+    ...typeScale.subhead,
+    fontWeight: '600',
+  },
+  scrollContent: {
+    padding: spacing.lg,
+    paddingBottom: spacing.xxxl,
+  },
+  listCard: {
     borderRadius: radii.md,
     borderWidth: StyleSheet.hairlineWidth,
     overflow: 'visible',
-  },
-  hintBar: {
-    height: 32,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-    paddingHorizontal: spacing.md,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-  },
-  hintText: {
-    ...typeScale.caption1,
   },
   row: {
     position: 'relative',
@@ -400,13 +517,13 @@ const styles = StyleSheet.create({
     zIndex: 100,
     elevation: 6,
     borderRadius: radii.sm,
-    borderWidth: 1,
+    borderWidth: 1.5,
     shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.16,
+    shadowOpacity: 0.18,
     shadowRadius: 8,
   },
   indexBadge: {
-    width: 24,
+    width: 26,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -442,7 +559,7 @@ const styles = StyleSheet.create({
     opacity: 0.3,
   },
   dragHandle: {
-    width: 42,
+    width: 44,
     height: 44,
     alignItems: 'center',
     justifyContent: 'center',

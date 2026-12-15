@@ -18,11 +18,11 @@ import type { SourceBinding, UnifiedTrack } from '../../src/core/models';
 import type { PlaylistPlatformInput } from '../../src/core/playlist/PlaylistImporter';
 import {
   CoverImage,
-  DraggableTrackList,
   FeedbackPressable,
   GlassSurface,
   LocatePlayingButton,
   PlayingSpectrum,
+  ReorderTracksModal,
   TrackRow,
   useScrollLocateVisibility,
 } from '../../src/components';
@@ -120,17 +120,13 @@ export default function LibraryScreen(): React.ReactElement {
   const [section, setSection] = useState<SectionKey>('all');
   const [offlineOnly, setOfflineOnly] = useState(false);
   const [libraryQuery, setLibraryQuery] = useState('');
-  const [reorderingListKey, setReorderingListKey] = useState<string | null>(null);
+  const [reorderTarget, setReorderTarget] = useState<
+    { kind: 'favorites' } | { kind: 'playlist'; id: string } | null
+  >(null);
   const scrollRef = useRef<ScrollView>(null);
-  const isDraggingReorderRef = useRef(false);
   const sectionYRef = useRef<Record<string, number>>({});
   const playlistCardYRef = useRef<Record<string, number>>({});
   const { visible: locateVisible, notifyScroll } = useScrollLocateVisibility(2400);
-
-  const handleReorderDragStateChange = (dragging: boolean) => {
-    isDraggingReorderRef.current = dragging;
-    scrollRef.current?.setNativeProps?.({ scrollEnabled: !dragging });
-  };
   const [favoritesExpanded, setFavoritesExpanded] = useState(false);
   const [recentExpanded, setRecentExpanded] = useState(false);
   const [expandedPlaylistId, setExpandedPlaylistId] = useState<string | null>(null);
@@ -394,44 +390,10 @@ export default function LibraryScreen(): React.ReactElement {
     }
   };
 
-  const renderTrackList = (
-    tracks: UnifiedTrack[],
-    listKey: string,
-    onReorder?: (fromIndex: number, toIndex: number) => void,
-  ) => {
-    const canReorder = Boolean(onReorder) && !isSearchingLibrary && !offlineOnly;
-    const isReordering = canReorder && reorderingListKey === listKey;
+  const renderTrackList = (tracks: UnifiedTrack[], listKey: string) => {
     const limit = visibleLimits[listKey] ?? 30;
     const shown = tracks.slice(0, limit);
     const remaining = tracks.length - shown.length;
-    if (isReordering && onReorder) {
-      return (
-        <View style={styles.listGroup}>
-          <DraggableTrackList
-            tracks={shown}
-            onReorder={onReorder}
-            onDragStateChange={handleReorderDragStateChange}
-          />
-          {remaining > 0 ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={`加载更多歌曲，剩余 ${remaining} 首`}
-              onPress={() =>
-                setVisibleLimits((prev) => ({
-                  ...prev,
-                  [listKey]: (prev[listKey] ?? 30) + 200,
-                }))
-              }
-              style={[styles.loadMoreButton, { backgroundColor: colors.fillSecondary }]}
-            >
-              <Text allowFontScaling style={[styles.loadMoreText, { color: colors.accentText }]}>
-                加载更多（剩余 {remaining} 首）
-              </Text>
-            </Pressable>
-          ) : null}
-        </View>
-      );
-    }
     return (
       <View style={styles.listGroup}>
         <View style={[styles.listCard, { backgroundColor: colors.bgCell, borderColor: colors.separator }]}>
@@ -701,12 +663,8 @@ export default function LibraryScreen(): React.ReactElement {
     <SafeAreaView style={[styles.safe, { backgroundColor: colors.bgGrouped }]} edges={['top']}>
       <ScrollView
         ref={scrollRef}
-        onScroll={() => {
-          if (!isDraggingReorderRef.current) notifyScroll();
-        }}
-        onScrollBeginDrag={() => {
-          if (!isDraggingReorderRef.current) notifyScroll();
-        }}
+        onScroll={notifyScroll}
+        onScrollBeginDrag={notifyScroll}
         scrollEventThrottle={100}
         contentContainerStyle={[
           styles.content,
@@ -1092,54 +1050,28 @@ export default function LibraryScreen(): React.ReactElement {
                           {!isSearchingLibrary && !offlineOnly && visibleFavorites.length > 1 ? (
                             <Pressable
                               accessibilityRole="button"
-                              accessibilityLabel={
-                                reorderingListKey === 'favorites' ? '完成排序' : '调节顺序'
-                              }
-                              onPress={() =>
-                                setReorderingListKey((prev) =>
-                                  prev === 'favorites' ? null : 'favorites',
-                                )
-                              }
+                              accessibilityLabel="调节顺序"
+                              onPress={() => setReorderTarget({ kind: 'favorites' })}
                               style={[
                                 styles.playlistActionBtn,
-                                {
-                                  backgroundColor:
-                                    reorderingListKey === 'favorites'
-                                      ? colors.accentFill
-                                      : colors.fillSecondary,
-                                },
+                                { backgroundColor: colors.fillSecondary },
                               ]}
                             >
                               <Ionicons
                                 name="swap-vertical-outline"
                                 size={16}
-                                color={
-                                  reorderingListKey === 'favorites'
-                                    ? colors.onAccent
-                                    : colors.label
-                                }
+                                color={colors.label}
                               />
                               <Text
                                 allowFontScaling
-                                style={[
-                                  styles.playlistActionText,
-                                  {
-                                    color:
-                                      reorderingListKey === 'favorites'
-                                        ? colors.onAccent
-                                        : colors.label,
-                                  },
-                                ]}
+                                style={[styles.playlistActionText, { color: colors.label }]}
                               >
-                                {reorderingListKey === 'favorites' ? '完成排序' : '排序'}
+                                排序
                               </Text>
                             </Pressable>
                           ) : null}
                         </View>
-                        {renderTrackList(visibleFavorites, 'favorites', (from, to) => {
-                          reorderFavorite(from, to);
-                          useSyncStore.getState().markDirty(`favorites:reorder:${Date.now()}`);
-                        })}
+                        {renderTrackList(visibleFavorites, 'favorites')}
                       </View>
                     ) : null}
                   </GlassSurface>
@@ -1333,62 +1265,32 @@ export default function LibraryScreen(): React.ReactElement {
                             {!isSearchingLibrary && !offlineOnly && playlist.tracks.length > 1 ? (
                               <Pressable
                                 accessibilityRole="button"
-                                accessibilityLabel={
-                                  reorderingListKey === `pl:${playlist.id}`
-                                    ? '完成排序'
-                                    : `调节 ${playlist.name} 顺序`
-                                }
+                                accessibilityLabel={`调节 ${playlist.name} 顺序`}
                                 onPress={() =>
-                                  setReorderingListKey((prev) =>
-                                    prev === `pl:${playlist.id}` ? null : `pl:${playlist.id}`,
-                                  )
+                                  setReorderTarget({ kind: 'playlist', id: playlist.id })
                                 }
                                 style={[
                                   styles.playlistActionBtn,
-                                  {
-                                    backgroundColor:
-                                      reorderingListKey === `pl:${playlist.id}`
-                                        ? colors.accentFill
-                                        : colors.fillSecondary,
-                                  },
+                                  { backgroundColor: colors.fillSecondary },
                                 ]}
                               >
                                 <Ionicons
                                   name="swap-vertical-outline"
                                   size={16}
-                                  color={
-                                    reorderingListKey === `pl:${playlist.id}`
-                                      ? colors.onAccent
-                                      : colors.label
-                                  }
+                                  color={colors.label}
                                 />
                                 <Text
                                   allowFontScaling
-                                  style={[
-                                    styles.playlistActionText,
-                                    {
-                                      color:
-                                        reorderingListKey === `pl:${playlist.id}`
-                                          ? colors.onAccent
-                                          : colors.label,
-                                    },
-                                  ]}
+                                  style={[styles.playlistActionText, { color: colors.label }]}
                                 >
-                                  {reorderingListKey === `pl:${playlist.id}`
-                                    ? '完成排序'
-                                    : '排序'}
+                                  排序
                                 </Text>
                               </Pressable>
                             ) : null}
                           </View>
                         ) : null}
                         {playlist.tracks.length > 0 ? (
-                          renderTrackList(playlist.tracks, `pl:${playlist.id}`, (from, to) => {
-                            reorderPlaylistTrack(playlist.id, from, to);
-                            useSyncStore
-                              .getState()
-                              .markDirty(`playlist:${playlist.id}:reorder:${Date.now()}`);
-                          })
+                          renderTrackList(playlist.tracks, `pl:${playlist.id}`)
                         ) : (
                           <Text allowFontScaling style={[styles.playlistEmpty, { color: colors.label2 }]}>
                             歌单还没有歌曲
@@ -1965,11 +1867,43 @@ export default function LibraryScreen(): React.ReactElement {
         </View>
       </Modal>
       <LocatePlayingButton
-        visible={Boolean(currentTrackLocation) && locateVisible && !reorderingListKey}
+        visible={Boolean(currentTrackLocation) && locateVisible}
         onPress={handleLocateCurrentTrack}
         bottomOffset={isDesktop ? 28 : 148}
         rightOffset={isDesktop ? 28 : 18}
       />
+
+      {(() => {
+        if (!reorderTarget) return null;
+        if (reorderTarget.kind === 'favorites') {
+          return (
+            <ReorderTracksModal
+              visible
+              title="我喜欢的音乐"
+              tracks={favorites}
+              onReorder={(from, to) => {
+                reorderFavorite(from, to);
+                useSyncStore.getState().markDirty(`favorites:reorder:${Date.now()}`);
+              }}
+              onClose={() => setReorderTarget(null)}
+            />
+          );
+        }
+        const pl = playlists.find((p) => p.id === reorderTarget.id);
+        if (!pl) return null;
+        return (
+          <ReorderTracksModal
+            visible
+            title={pl.name}
+            tracks={pl.tracks}
+            onReorder={(from, to) => {
+              reorderPlaylistTrack(pl.id, from, to);
+              useSyncStore.getState().markDirty(`playlist:${pl.id}:reorder:${Date.now()}`);
+            }}
+            onClose={() => setReorderTarget(null)}
+          />
+        );
+      })()}
     </SafeAreaView>
   );
 }
