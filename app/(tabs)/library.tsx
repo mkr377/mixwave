@@ -108,6 +108,8 @@ export default function LibraryScreen(): React.ReactElement {
   const deletePlaylist = useLibraryStore((s) => s.deletePlaylist);
   const addTrackToPlaylist = useLibraryStore((s) => s.addTrackToPlaylist);
   const removeTrackFromPlaylist = useLibraryStore((s) => s.removeTrackFromPlaylist);
+  const reorderFavorite = useLibraryStore((s) => s.reorderFavorite);
+  const reorderPlaylistTrack = useLibraryStore((s) => s.reorderPlaylistTrack);
   const downloadRecords = useDownloadStore((s) => s.records);
   const currentTrack = usePlayerStore((s) => s.currentTrack);
   const isPlaying = usePlayerStore((s) => s.isPlaying);
@@ -115,6 +117,7 @@ export default function LibraryScreen(): React.ReactElement {
   const [section, setSection] = useState<SectionKey>('all');
   const [offlineOnly, setOfflineOnly] = useState(false);
   const [libraryQuery, setLibraryQuery] = useState('');
+  const [reorderingListKey, setReorderingListKey] = useState<string | null>(null);
   const [favoritesExpanded, setFavoritesExpanded] = useState(false);
   const [recentExpanded, setRecentExpanded] = useState(false);
   const [expandedPlaylistId, setExpandedPlaylistId] = useState<string | null>(null);
@@ -378,7 +381,13 @@ export default function LibraryScreen(): React.ReactElement {
     }
   };
 
-  const renderTrackList = (tracks: UnifiedTrack[], listKey: string) => {
+  const renderTrackList = (
+    tracks: UnifiedTrack[],
+    listKey: string,
+    onReorder?: (fromIndex: number, toIndex: number) => void,
+  ) => {
+    const canReorder = Boolean(onReorder) && !isSearchingLibrary && !offlineOnly;
+    const isReordering = canReorder && reorderingListKey === listKey;
     const limit = visibleLimits[listKey] ?? 30;
     const shown = tracks.slice(0, limit);
     const remaining = tracks.length - shown.length;
@@ -392,11 +401,63 @@ export default function LibraryScreen(): React.ReactElement {
               showSourceBadge={false}
               onPress={() => playTrack(track, tracks)}
               isFavorite={favoriteKeySet.has(track.canonicalKey)}
-              onToggleFavorite={() => toggleFavorite(track)}
+              onToggleFavorite={isReordering ? undefined : () => toggleFavorite(track)}
               downloadStatus={downloadStatusMap.get(track.canonicalKey)}
-              onDownload={() => {
-                getDownloadManager().enqueue(track);
-              }}
+              onDownload={
+                isReordering
+                  ? undefined
+                  : () => {
+                      getDownloadManager().enqueue(track);
+                    }
+              }
+              trailing={
+                isReordering && onReorder ? (
+                  <View style={styles.reorderActions}>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`置顶 ${track.meta.title}`}
+                      disabled={idx === 0}
+                      onPress={() => onReorder(idx, 0)}
+                      style={[styles.reorderBtn, idx === 0 && styles.reorderBtnDisabled]}
+                    >
+                      <Ionicons
+                        name="arrow-up-circle-outline"
+                        size={19}
+                        color={idx === 0 ? colors.label3 : colors.accentText}
+                      />
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`上移 ${track.meta.title}`}
+                      disabled={idx === 0}
+                      onPress={() => onReorder(idx, idx - 1)}
+                      style={[styles.reorderBtn, idx === 0 && styles.reorderBtnDisabled]}
+                    >
+                      <Ionicons
+                        name="chevron-up"
+                        size={20}
+                        color={idx === 0 ? colors.label3 : colors.label}
+                      />
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`下移 ${track.meta.title}`}
+                      disabled={idx >= tracks.length - 1}
+                      onPress={() => onReorder(idx, idx + 1)}
+                      style={[
+                        styles.reorderBtn,
+                        idx >= tracks.length - 1 && styles.reorderBtnDisabled,
+                      ]}
+                    >
+                      <Ionicons
+                        name="chevron-down"
+                        size={20}
+                        color={idx >= tracks.length - 1 ? colors.label3 : colors.label}
+                      />
+                    </Pressable>
+                  </View>
+                ) : undefined
+              }
             />
           ))}
         </View>
@@ -899,8 +960,57 @@ export default function LibraryScreen(): React.ReactElement {
                               设封面
                             </Text>
                           </Pressable>
+                          {!isSearchingLibrary && !offlineOnly && visibleFavorites.length > 1 ? (
+                            <Pressable
+                              accessibilityRole="button"
+                              accessibilityLabel={
+                                reorderingListKey === 'favorites' ? '完成排序' : '调节顺序'
+                              }
+                              onPress={() =>
+                                setReorderingListKey((prev) =>
+                                  prev === 'favorites' ? null : 'favorites',
+                                )
+                              }
+                              style={[
+                                styles.playlistActionBtn,
+                                {
+                                  backgroundColor:
+                                    reorderingListKey === 'favorites'
+                                      ? colors.accentFill
+                                      : colors.fillSecondary,
+                                },
+                              ]}
+                            >
+                              <Ionicons
+                                name="swap-vertical-outline"
+                                size={16}
+                                color={
+                                  reorderingListKey === 'favorites'
+                                    ? colors.onAccent
+                                    : colors.label
+                                }
+                              />
+                              <Text
+                                allowFontScaling
+                                style={[
+                                  styles.playlistActionText,
+                                  {
+                                    color:
+                                      reorderingListKey === 'favorites'
+                                        ? colors.onAccent
+                                        : colors.label,
+                                  },
+                                ]}
+                              >
+                                {reorderingListKey === 'favorites' ? '完成排序' : '排序'}
+                              </Text>
+                            </Pressable>
+                          ) : null}
                         </View>
-                        {renderTrackList(visibleFavorites, 'favorites')}
+                        {renderTrackList(visibleFavorites, 'favorites', (from, to) => {
+                          reorderFavorite(from, to);
+                          useSyncStore.getState().markDirty(`favorites:reorder:${Date.now()}`);
+                        })}
                       </View>
                     ) : null}
                   </GlassSurface>
@@ -1081,10 +1191,65 @@ export default function LibraryScreen(): React.ReactElement {
                                 设封面
                               </Text>
                             </Pressable>
+                            {!isSearchingLibrary && !offlineOnly && playlist.tracks.length > 1 ? (
+                              <Pressable
+                                accessibilityRole="button"
+                                accessibilityLabel={
+                                  reorderingListKey === `pl:${playlist.id}`
+                                    ? '完成排序'
+                                    : `调节 ${playlist.name} 顺序`
+                                }
+                                onPress={() =>
+                                  setReorderingListKey((prev) =>
+                                    prev === `pl:${playlist.id}` ? null : `pl:${playlist.id}`,
+                                  )
+                                }
+                                style={[
+                                  styles.playlistActionBtn,
+                                  {
+                                    backgroundColor:
+                                      reorderingListKey === `pl:${playlist.id}`
+                                        ? colors.accentFill
+                                        : colors.fillSecondary,
+                                  },
+                                ]}
+                              >
+                                <Ionicons
+                                  name="swap-vertical-outline"
+                                  size={16}
+                                  color={
+                                    reorderingListKey === `pl:${playlist.id}`
+                                      ? colors.onAccent
+                                      : colors.label
+                                  }
+                                />
+                                <Text
+                                  allowFontScaling
+                                  style={[
+                                    styles.playlistActionText,
+                                    {
+                                      color:
+                                        reorderingListKey === `pl:${playlist.id}`
+                                          ? colors.onAccent
+                                          : colors.label,
+                                    },
+                                  ]}
+                                >
+                                  {reorderingListKey === `pl:${playlist.id}`
+                                    ? '完成排序'
+                                    : '排序'}
+                                </Text>
+                              </Pressable>
+                            ) : null}
                           </View>
                         ) : null}
                         {playlist.tracks.length > 0 ? (
-                          renderTrackList(playlist.tracks, `pl:${playlist.id}`)
+                          renderTrackList(playlist.tracks, `pl:${playlist.id}`, (from, to) => {
+                            reorderPlaylistTrack(playlist.id, from, to);
+                            useSyncStore
+                              .getState()
+                              .markDirty(`playlist:${playlist.id}:reorder:${Date.now()}`);
+                          })
                         ) : (
                           <Text allowFontScaling style={[styles.playlistEmpty, { color: colors.label2 }]}>
                             歌单还没有歌曲
@@ -1694,6 +1859,20 @@ const styles = StyleSheet.create({
   emptySearchResetText: {
     ...typeScale.footnote,
     fontWeight: '600',
+  },
+  reorderActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 2,
+  },
+  reorderBtn: {
+    width: 34,
+    height: 36,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  reorderBtnDisabled: {
+    opacity: 0.35,
   },
   titleRow: {
     flexDirection: 'row',

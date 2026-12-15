@@ -42,6 +42,7 @@ export interface LibraryState {
   addFavorites: (tracks: UnifiedTrack[]) => number;
   setFavoritesCover: (coverUrl?: string) => void;
   removeFavorite: (canonicalKey: string) => void;
+  reorderFavorite: (fromIndex: number, toIndex: number) => void;
   recordRecent: (track: UnifiedTrack, playedAt?: number) => void;
   createPlaylist: (name: string) => Playlist;
   importPlaylist: (name: string, tracks: UnifiedTrack[]) => Playlist;
@@ -50,6 +51,7 @@ export interface LibraryState {
   deletePlaylist: (id: string) => void;
   addTrackToPlaylist: (playlistId: string, track: UnifiedTrack) => void;
   removeTrackFromPlaylist: (playlistId: string, canonicalKey: string) => void;
+  reorderPlaylistTrack: (playlistId: string, fromIndex: number, toIndex: number) => void;
   updateTrackBindings: (track: UnifiedTrack) => void;
   setTrackCover: (canonicalKey: string, coverUrl: string) => void;
   markSynced: (keys?: string[]) => void;
@@ -254,6 +256,40 @@ export const useLibraryStore = create<LibraryState>()(
       };
     }),
 
+  reorderFavorite: (fromIndex, toIndex) =>
+    set((state) => {
+      const len = state.favorites.length;
+      if (
+        fromIndex === toIndex ||
+        fromIndex < 0 ||
+        toIndex < 0 ||
+        fromIndex >= len ||
+        toIndex >= len
+      ) {
+        return state;
+      }
+      const nextFavorites = [...state.favorites];
+      const [moved] = nextFavorites.splice(fromIndex, 1);
+      nextFavorites.splice(toIndex, 0, moved);
+      const baseTs = Date.now() + len;
+      const nextAddedAt = { ...state.favoriteAddedAt };
+      const nextUpdatedAt = { ...state.favoriteUpdatedAt };
+      const pendingSet = new Set(state.pendingSyncKeys);
+      for (let i = 0; i < nextFavorites.length; i += 1) {
+        const key = nextFavorites[i].canonicalKey;
+        const ts = baseTs - i;
+        nextAddedAt[key] = ts;
+        nextUpdatedAt[key] = ts;
+        pendingSet.add(key);
+      }
+      return {
+        favorites: nextFavorites,
+        favoriteAddedAt: nextAddedAt,
+        favoriteUpdatedAt: nextUpdatedAt,
+        pendingSyncKeys: [...pendingSet],
+      };
+    }),
+
   toggleFavorite: (track) => {
     if (get().isFavorite(track.canonicalKey)) get().removeFavorite(track.canonicalKey);
     else get().addFavorite(track);
@@ -427,6 +463,34 @@ export const useLibraryStore = create<LibraryState>()(
                 updatedAt: now,
               }
             : playlist,
+        ),
+        pendingSyncKeys: state.pendingSyncKeys.includes(`playlist:${playlistId}`)
+          ? state.pendingSyncKeys
+          : [...state.pendingSyncKeys, `playlist:${playlistId}`],
+      };
+    }),
+
+  reorderPlaylistTrack: (playlistId, fromIndex, toIndex) =>
+    set((state) => {
+      const target = state.playlists.find((p) => p.id === playlistId);
+      if (!target) return state;
+      const len = target.tracks.length;
+      if (
+        fromIndex === toIndex ||
+        fromIndex < 0 ||
+        toIndex < 0 ||
+        fromIndex >= len ||
+        toIndex >= len
+      ) {
+        return state;
+      }
+      const nextTracks = [...target.tracks];
+      const [moved] = nextTracks.splice(fromIndex, 1);
+      nextTracks.splice(toIndex, 0, moved);
+      const now = Date.now();
+      return {
+        playlists: state.playlists.map((p) =>
+          p.id === playlistId ? { ...p, tracks: nextTracks, updatedAt: now } : p,
         ),
         pendingSyncKeys: state.pendingSyncKeys.includes(`playlist:${playlistId}`)
           ? state.pendingSyncKeys
