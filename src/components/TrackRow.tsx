@@ -70,7 +70,7 @@ export const TrackRow = React.memo(function TrackRow({
   const isCurrentPlaying = usePlayerStore(
     (s) => s.currentTrack?.canonicalKey === track.canonicalKey && s.isPlaying,
   );
-  const { opacity, overlayColor, triggerPressIn, triggerPressOut } = useTapFeedback();
+  const { opacity, overlayColor, triggerTap } = useTapFeedback();
 
   const secondary =
     subtitle ??
@@ -90,9 +90,10 @@ export const TrackRow = React.memo(function TrackRow({
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={`播放 ${track.meta.title}`}
-        onPress={onPress}
-        onPressIn={triggerPressIn}
-        onPressOut={triggerPressOut}
+        onPress={() => {
+          triggerTap();
+          onPress?.();
+        }}
         style={[
           styles.main,
           Platform.OS === 'web' ? ({ cursor: 'pointer' } as never) : null,

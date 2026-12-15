@@ -33,13 +33,12 @@ export function useTapFeedback() {
 
   useEffect(() => clearPending, [clearPending]);
 
-  const triggerPressIn = useCallback(() => {
+  /**
+   * Fires a crisp dark tap highlight only on confirmed press (never during scroll).
+   */
+  const triggerTap = useCallback(() => {
     clearPending();
     opacity.setValue(1);
-  }, [clearPending, opacity]);
-
-  const triggerPressOut = useCallback(() => {
-    clearPending();
     fadeTimerRef.current = setTimeout(() => {
       fadeTimerRef.current = null;
       const anim = Animated.timing(opacity, {
@@ -59,8 +58,7 @@ export function useTapFeedback() {
   return {
     opacity,
     overlayColor,
-    triggerPressIn,
-    triggerPressOut,
+    triggerTap,
   };
 }
 
@@ -97,55 +95,38 @@ export interface FeedbackPressableProps extends PressableProps {
 }
 
 /**
- * Pressable wrapper that renders a brief dark tap-feedback flash on both
- * desktop and mobile, fading out smoothly after release.
+ * Pressable wrapper that renders a brief dark tap-feedback flash on confirmed
+ * clicks/taps (never triggered while scrolling), fading out smoothly.
  */
 export function FeedbackPressable({
   borderRadius = 0,
-  onPressIn,
-  onPressOut,
+  onPress,
   style,
   children,
   ...rest
 }: FeedbackPressableProps): React.ReactElement {
-  const { opacity, overlayColor, triggerPressIn, triggerPressOut } = useTapFeedback();
+  const { opacity, overlayColor, triggerTap } = useTapFeedback();
 
-  const handlePressIn = useCallback(
+  const handlePress = useCallback(
     (e: GestureResponderEvent) => {
-      triggerPressIn();
-      onPressIn?.(e);
+      triggerTap();
+      onPress?.(e);
     },
-    [onPressIn, triggerPressIn],
-  );
-
-  const handlePressOut = useCallback(
-    (e: GestureResponderEvent) => {
-      triggerPressOut();
-      onPressOut?.(e);
-    },
-    [onPressOut, triggerPressOut],
+    [onPress, triggerTap],
   );
 
   return (
     <Pressable
       {...rest}
-      onPressIn={handlePressIn}
-      onPressOut={handlePressOut}
-      style={(state) => {
-        const resolved = typeof style === 'function' ? style(state) : style;
-        return [
-          styles.container,
-          borderRadius > 0 ? { borderRadius } : null,
-          resolved,
-        ];
-      }}
+      onPress={handlePress}
+      style={(state) => [
+        styles.container,
+        { borderRadius },
+        typeof style === 'function' ? style(state) : style,
+      ]}
     >
       {children}
-      <TapFeedbackOverlay
-        opacity={opacity}
-        color={overlayColor}
-        borderRadius={borderRadius}
-      />
+      <TapFeedbackOverlay opacity={opacity} color={overlayColor} borderRadius={borderRadius} />
     </Pressable>
   );
 }
