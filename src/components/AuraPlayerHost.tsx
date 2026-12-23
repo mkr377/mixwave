@@ -378,6 +378,8 @@ export function AuraPlayerHost(): React.ReactElement | null {
   const initializedRef = useRef(false);
   const pendingOpenAfterPrewarmRef = useRef(false);
   const iosLayoutNotifiedRef = useRef(false);
+  const iosSurfaceLaidOutRef = useRef(false);
+  const iosAnchoredOnTabRef = useRef<boolean | null>(null);
 
   const hasTrack = Boolean(track);
   const isCapsule = miniPlayerStyle === 'capsule';
@@ -403,7 +405,29 @@ export function AuraPlayerHost(): React.ReactElement | null {
     pathname === '/settings';
   const detailBottom = Math.max(12, safeBottom + 8);
   const detailOffsetDown = Math.max(0, miniPlayerBottom - detailBottom);
-  const miniOffsetYDp = isTabRoute ? 0 : detailOffsetDown;
+
+  // On iOS, anchor `miniLayer`'s fixed CSS `bottom` to whichever route type (Tab vs Detail)
+  // is active when a track first mounts so playback started inside detail pages (e.g. Downloads)
+  // lands at the exact bottom offset on frame 0 with zero upward flash or snap-down.
+  if (!hasTrack) {
+    iosAnchoredOnTabRef.current = null;
+    initializedRef.current = false;
+  } else if (Platform.OS === 'ios' && iosAnchoredOnTabRef.current === null) {
+    iosAnchoredOnTabRef.current = isTabRoute;
+  }
+
+  const effectiveMiniBaseBottom =
+    Platform.OS === 'ios' && iosAnchoredOnTabRef.current === false
+      ? detailBottom
+      : miniPlayerBottom;
+  const miniOffsetYDp =
+    Platform.OS === 'ios' && iosAnchoredOnTabRef.current === false
+      ? isTabRoute
+        ? -detailOffsetDown
+        : 0
+      : isTabRoute
+        ? 0
+        : detailOffsetDown;
 
   // Mount the full player & shared layers right after the initial host & mini-layer frame
   // so native OnHierarchyChangeListener hides them synchronously before their first draw.
@@ -412,6 +436,7 @@ export function AuraPlayerHost(): React.ReactElement | null {
       setPrewarmed(false);
       pendingOpenAfterPrewarmRef.current = false;
       iosLayoutNotifiedRef.current = false;
+      iosSurfaceLaidOutRef.current = false;
       return;
     }
     let raf1 = 0;
@@ -437,6 +462,12 @@ export function AuraPlayerHost(): React.ReactElement | null {
     }
     return undefined;
   }, [prewarmed]);
+
+  const handleIOSSurfaceLayout = useCallback(() => {
+    if (Platform.OS !== 'ios' || iosSurfaceLaidOutRef.current) return;
+    iosSurfaceLaidOutRef.current = true;
+    setIosLayoutReadyTick((n) => n + 1);
+  }, []);
 
   const handleIOSPrewarmedLayout = useCallback(() => {
     if (Platform.OS !== 'ios' || iosLayoutNotifiedRef.current) return;
@@ -536,8 +567,8 @@ export function AuraPlayerHost(): React.ReactElement | null {
   );
   const resolvedMiniMetaWidth = measuredMiniMetaWidth ?? fallbackMiniMetaWidth;
   const miniLayerStaticStyle = useMemo(
-    () => [styles.miniLayerWrap, { bottom: miniPlayerBottom }],
-    [miniPlayerBottom],
+    () => [styles.miniLayerWrap, { bottom: effectiveMiniBaseBottom }],
+    [effectiveMiniBaseBottom],
   );
   const shadowStaticStyle = useMemo(
     () => [
@@ -611,6 +642,7 @@ export function AuraPlayerHost(): React.ReactElement | null {
           collapsable={false}
           pointerEvents="box-none"
           style={styles.iosSurfaceClip}
+          onLayout={handleIOSSurfaceLayout}
         >
           {prewarmed ? (
             <View

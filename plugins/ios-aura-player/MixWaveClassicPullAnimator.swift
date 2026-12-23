@@ -128,6 +128,8 @@ final class MixWaveClassicPullAnimator: NSObject, UIGestureRecognizerDelegate {
     pan.cancelsTouchesInView = true
     pan.delaysTouchesBegan = false
     pan.delaysTouchesEnded = false
+    MWMarkObjectOwnedByAnimator(pan)
+    MWMarkViewMutated(root, .gesture)
     root.addGestureRecognizer(pan)
     gestureRootView = root
     panGesture = pan
@@ -289,8 +291,7 @@ final class MixWaveClassicPullAnimator: NSObject, UIGestureRecognizerDelegate {
     while let current = cursor {
       if let recognizers = current.gestureRecognizers {
         for gr in recognizers where MWReactIsTouchHandlerGesture(gr) {
-          gr.isEnabled = false
-          gr.isEnabled = true
+          MWCancelAndResetTouchHandlerGesture(gr)
         }
       }
       cursor = current.superview
@@ -314,6 +315,7 @@ final class MixWaveClassicPullAnimator: NSObject, UIGestureRecognizerDelegate {
     CATransaction.setDisableActions(true)
 
     if let sheet = sheet {
+      MWMarkViewMutated(sheet, [.hidden, .alpha, .transform])
       sheet.isHidden = false
       sheet.alpha = 1.0
       sheet.transform = currentOffsetPt > 0.05
@@ -324,6 +326,7 @@ final class MixWaveClassicPullAnimator: NSObject, UIGestureRecognizerDelegate {
     let showCorner = forceTopCorner || currentOffsetPt > 0.5
     if let clip = clip {
       if topCornerActive != showCorner {
+        MWMarkViewMutated(clip, [.cornerRadius, .clipsBounds])
         topCornerActive = showCorner
         clip.layer.masksToBounds = showCorner
         clip.layer.cornerRadius = showCorner ? Self.topCornerPt : 0.0
@@ -335,6 +338,7 @@ final class MixWaveClassicPullAnimator: NSObject, UIGestureRecognizerDelegate {
     }
 
     if let scrim = scrim {
+      MWMarkViewMutated(scrim, [.hidden, .alpha, .bgColor])
       if currentOffsetPt > 0.5 {
         let progress = min(1.0, max(0.0, currentOffsetPt / screenH))
         scrim.isHidden = false
@@ -429,19 +433,43 @@ final class MixWaveClassicPullAnimator: NSObject, UIGestureRecognizerDelegate {
       } else {
         dismissing = false
         dismissed = true
+        let rootForFailsafe = gestureRootView ?? findTopmostView(ID.root)
+        detachPanGesture()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if let sheet = findTopmostView(ID.sheet) {
+          MWMarkViewMutated(sheet, [.hidden, .alpha, .transform])
           sheet.transform = CGAffineTransform(translationX: 0, y: animTargetOffset)
           sheet.isHidden = true
           sheet.alpha = 0.0
         }
         if let scrim = findTopmostView(ID.scrim) {
+          MWMarkViewMutated(scrim, [.hidden, .alpha, .bgColor])
           scrim.isHidden = true
           scrim.backgroundColor = .clear
         }
         CATransaction.commit()
         MixWaveAuraPlayerModule.emitClassicPlayerDismiss()
+        scheduleDismissFailsafe(for: rootForFailsafe)
+      }
+    }
+  }
+
+  /// Safety net in case JS route pop fails or is dropped: ensures the transparent modal
+  /// can never linger invisibly on screen and block touches across the app.
+  private func scheduleDismissFailsafe(for root: UIView?) {
+    guard let root = root else { return }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) { [weak self, weak root] in
+      guard let self = self, self.dismissed, let root = root, root.window != nil else { return }
+      var responder: UIResponder? = root
+      while let current = responder {
+        if let vc = current as? UIViewController,
+           vc.presentingViewController != nil,
+           !vc.isBeingDismissed {
+          vc.dismiss(animated: true, completion: nil)
+          return
+        }
+        responder = current.next
       }
     }
   }

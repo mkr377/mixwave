@@ -164,8 +164,10 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
   private weak var gestureHostView: UIView?
   private var panGesture: UIPanGestureRecognizer?
   private weak var observedMiniSurface: UIView?
-  private var miniBoundsObservation: NSKeyValueObservation?
-  private var miniCenterObservation: NSKeyValueObservation?
+  private weak var observedMiniWrapper: UIView?
+  private weak var observedMiniLayer: UIView?
+  private var miniLayoutObservations: [NSKeyValueObservation] = []
+  private var layoutCoalesceScheduled: Bool = false
   private weak var observedSurfaceLayer: CALayer?
   private var surfaceMaskObservation: NSKeyValueObservation?
   private var expectedSurfaceMaskActive: Bool = false
@@ -202,6 +204,9 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
 
   private override init() {
     super.init()
+    MWMarkObjectOwnedByAnimator(surfaceBorderLayer)
+    MWMarkObjectOwnedByAnimator(nativeShadowHostLayer)
+    MWMarkObjectOwnedByAnimator(nativeBlurContainer)
     nativeShadowHostLayer.mask = nativeShadowEvenOddMask
     nativeShadowHostLayer.addSublayer(nativeShadowKeyLayer)
     nativeShadowHostLayer.addSublayer(nativeShadowAmbientLayer)
@@ -250,6 +255,9 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
         self.nativeShadowHostLayer.removeFromSuperlayer()
         self.nativeBlurContainer.removeFromSuperview()
         self.lastNativeBlurDark = nil
+        for box in self.viewCache.values {
+          MWRestoreMutatedView(box.view)
+        }
         self.dragMode = .none
         self.expansion = 0.0
         self.springTarget = 0.0
@@ -262,6 +270,10 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
         self.hasAppliedMiniOffsetOnce = false
         self.lastAppliedMiniOffsetPt = 0.0
         self.currentMiniOffsetPt = 0.0
+        self.retryCount = 0
+        self.retryScheduled = false
+        self.deferredSyncScheduled = false
+        self.layoutCoalesceScheduled = false
         return
       }
 
@@ -275,6 +287,12 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
       }
 
       guard let surface = self.findView(ID.surface), surface.bounds.width > 0, surface.bounds.height > 0 else {
+        if self.findView(ID.miniLayer) != nil {
+          self.syncMiniLayerOffset(
+            targetPt: miniOffsetYPt,
+            immediate: immediateOffset || !self.hasAppliedMiniOffsetOnce
+          )
+        }
         self.scheduleRetrySync()
         return
       }
@@ -300,6 +318,9 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
       // Always run a deferred pass on the next runloop turn so views mounted by Fabric
       // right after JS useLayoutEffect (e.g. prewarmed fullBg/fullContent/sharedLayer) are caught immediately.
       self.scheduleDeferredPostMountSync(forceResetCache: styleChanged || enabledChanged)
+      if styleChanged {
+        self.scheduleStyleFollowUpSync()
+      }
 
       if !self.areCorePrewarmedViewsReady() {
         self.scheduleRetrySync()
@@ -392,6 +413,22 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
     }
   }
 
+  private func scheduleStyleFollowUpSync() {
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in
+      guard let self = self, self.enabled, self.hasTrack else { return }
+      self.viewCache.removeAll()
+      self.anchorsCaptured = false
+      if let surface = self.findView(ID.surface), surface.bounds.width > 0 {
+        self.attachMiniSurfaceObserversIfNeeded()
+        self.attachSurfaceMaskObserverIfNeeded(surface: surface)
+        if self.springDisplayLink == nil && self.dragMode == .none {
+          self.expansion = self.expansion >= 0.5 ? 1.0 : 0.0
+          self.applyMorphFrame(rawE: self.expansion, isSettled: true)
+        }
+      }
+    }
+  }
+
   // MARK: - Gesture Handling
 
   private func attachPanGestureIfNeeded() {
@@ -406,6 +443,8 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
     pan.cancelsTouchesInView = true
     pan.delaysTouchesBegan = false
     pan.delaysTouchesEnded = false
+    MWMarkObjectOwnedByAnimator(pan)
+    MWMarkViewMutated(host, .gesture)
     host.addGestureRecognizer(pan)
     gestureHostView = host
     panGesture = pan
@@ -609,8 +648,7 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
     while let current = cursor {
       if let recognizers = current.gestureRecognizers {
         for gr in recognizers where MWReactIsTouchHandlerGesture(gr) {
-          gr.isEnabled = false
-          gr.isEnabled = true
+          MWCancelAndResetTouchHandlerGesture(gr)
         }
       }
       cursor = current.superview
@@ -686,7 +724,8 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
 
   private func syncMiniLayerOffset(targetPt: CGFloat, immediate: Bool) {
     guard let miniLayer = findView(ID.miniLayer) else { return }
-    if hasAppliedMiniOffsetOnce && abs(lastAppliedMiniOffsetPt - targetPt) < 0.25 {
+    let transformDrifted = abs(miniLayer.transform.ty - targetPt) > 0.25
+    if !transformDrifted && hasAppliedMiniOffsetOnce && abs(lastAppliedMiniOffsetPt - targetPt) < 0.25 {
       return
     }
     hasAppliedMiniOffsetOnce = true
@@ -697,7 +736,10 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
 
     if immediate || expansion > 0.05 {
       currentMiniOffsetPt = targetPt
-      miniLayer.transform = CGAffineTransform(translationX: 0, y: targetPt)
+      MWMarkViewMutated(miniLayer, .transform)
+      miniLayer.transform = abs(targetPt) > 0.05
+        ? CGAffineTransform(translationX: 0, y: targetPt)
+        : .identity
       if expansion <= 0.05 && springDisplayLink == nil && dragMode == .none {
         anchorsCaptured = false
         applyMorphFrame(rawE: expansion, isSettled: true)
@@ -729,7 +771,12 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
     let curPt = lerp(offsetAnimStartPt, offsetAnimTargetPt, easedT)
     currentMiniOffsetPt = curPt
 
-    findView(ID.miniLayer)?.transform = CGAffineTransform(translationX: 0, y: curPt)
+    if let miniLayer = findView(ID.miniLayer) {
+      MWMarkViewMutated(miniLayer, .transform)
+      miniLayer.transform = abs(curPt) > 0.05
+        ? CGAffineTransform(translationX: 0, y: curPt)
+        : .identity
+    }
     if expansion <= 0.001 && springDisplayLink == nil && dragMode == .none {
       anchorsCaptured = false
       applyMorphFrame(rawE: 0.0, isSettled: true)
@@ -749,34 +796,70 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
 
   private func attachMiniSurfaceObserversIfNeeded() {
     guard let miniSurface = findView(ID.miniSurface) else { return }
-    if observedMiniSurface === miniSurface { return }
+    let miniWrapper = miniSurface.superview
+    let miniLayer = findView(ID.miniLayer)
+    if observedMiniSurface === miniSurface &&
+       observedMiniWrapper === miniWrapper &&
+       observedMiniLayer === miniLayer &&
+       !miniLayoutObservations.isEmpty {
+      return
+    }
     detachMiniSurfaceObservers()
     observedMiniSurface = miniSurface
-    let onChange: () -> Void = { [weak self] in
-      guard let self = self, self.enabled, self.hasTrack else { return }
+    observedMiniWrapper = miniWrapper
+    observedMiniLayer = miniLayer
+
+    let scheduleSync: () -> Void = { [weak self] in
+      self?.scheduleCoalescedLayoutSync()
+    }
+    let targets = [miniSurface, miniWrapper, miniLayer].compactMap { $0 }
+    var seen = Set<ObjectIdentifier>()
+    for target in targets {
+      let key = ObjectIdentifier(target)
+      if seen.contains(key) { continue }
+      seen.insert(key)
+      miniLayoutObservations.append(
+        target.observe(\.bounds, options: [.old, .new]) { _, change in
+          if change.oldValue != change.newValue {
+            scheduleSync()
+          }
+        }
+      )
+      miniLayoutObservations.append(
+        target.observe(\.center, options: [.old, .new]) { _, change in
+          if change.oldValue != change.newValue {
+            scheduleSync()
+          }
+        }
+      )
+    }
+  }
+
+  /// Coalesces KVO bounds/center notifications to the end of the current Fabric mounting
+  /// transaction so parent (`miniLayer`) and child (`miniSurface`) frames are both settled
+  /// before measuring `miniSurfaceRect` (prevents 10pt offset double-outline on Capsule <-> Card).
+  private func scheduleCoalescedLayoutSync() {
+    guard !layoutCoalesceScheduled else { return }
+    layoutCoalesceScheduled = true
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self else { return }
+      self.layoutCoalesceScheduled = false
+      guard self.enabled, self.hasTrack else { return }
       self.anchorsCaptured = false
       if self.springDisplayLink == nil && self.dragMode == .none && self.expansion <= 0.001 {
         self.applyMorphFrame(rawE: 0.0, isSettled: true)
       }
     }
-    miniBoundsObservation = miniSurface.observe(\.bounds, options: [.old, .new]) { _, change in
-      if change.oldValue != change.newValue {
-        onChange()
-      }
-    }
-    miniCenterObservation = miniSurface.observe(\.center, options: [.old, .new]) { _, change in
-      if change.oldValue != change.newValue {
-        onChange()
-      }
-    }
   }
 
   private func detachMiniSurfaceObservers() {
-    miniBoundsObservation?.invalidate()
-    miniBoundsObservation = nil
-    miniCenterObservation?.invalidate()
-    miniCenterObservation = nil
+    for obs in miniLayoutObservations {
+      obs.invalidate()
+    }
+    miniLayoutObservations.removeAll()
     observedMiniSurface = nil
+    observedMiniWrapper = nil
+    observedMiniLayer = nil
   }
 
   private func attachSurfaceMaskObserverIfNeeded(surface: UIView) {
@@ -784,9 +867,9 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
     if observedSurfaceLayer === layer && surfaceMaskObservation != nil { return }
     detachSurfaceMaskObserver()
     observedSurfaceLayer = layer
-    surfaceMaskObservation = layer.observe(\.mask, options: [.new]) { [weak self, weak layer] _, _ in
-      guard let self = self, let layer = layer else { return }
-      guard self.enabled, self.hasTrack, self.expectedSurfaceMaskActive, !self.isUpdatingSurfaceMask else {
+    surfaceMaskObservation = layer.observe(\.mask, options: [.new]) { [weak self, weak surface, weak layer] _, _ in
+      guard let self = self, let surface = surface, let layer = layer else { return }
+      guard surface.window != nil, self.enabled, self.hasTrack, self.expectedSurfaceMaskActive, !self.isUpdatingSurfaceMask else {
         return
       }
       if layer.mask !== self.surfaceMaskLayer {
@@ -1011,8 +1094,10 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
 
     // 1. Background scrim (drives backgroundColor alpha directly so initial transparent mount never flashes)
     if let scrim = scrim {
+      MWMarkViewMutated(scrim, [.hidden, .alpha, .bgColor])
       if settledCollapsed {
         scrim.isHidden = true
+        scrim.alpha = 1.0
         scrim.backgroundColor = .clear
       } else {
         scrim.isHidden = false
@@ -1022,6 +1107,7 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
     }
 
     // 2. Single unified outer boundary (CAShapeLayer mask + 1px highlight border + pixel-matched native shadow & blur)
+    MWMarkViewMutated(surface, [.mask, .sublayer])
     if surfaceBorderLayer.superlayer !== surface.layer {
       surface.layer.addSublayer(surfaceBorderLayer)
     }
@@ -1126,9 +1212,10 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
       fullBgAlpha = smoothstep(0.0, Self.fullBgFadeEnd, e)
     }
     if let fullBg = fullBg {
+      MWMarkViewMutated(fullBg, [.hidden, .alpha])
       if settledCollapsed || fullBgAlpha <= 0.005 {
         fullBg.isHidden = true
-        fullBg.alpha = 0.0
+        fullBg.alpha = 1.0
       } else {
         fullBg.isHidden = false
         fullBg.alpha = fullBgAlpha
@@ -1138,9 +1225,10 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
     // 4. Full player content container
     let chromeAlpha = clamp((e - Self.chromeRevealStart) / (1.0 - Self.chromeRevealStart), min: 0.0, max: 1.0)
     if let fullContent = fullContent {
+      MWMarkViewMutated(fullContent, [.hidden, .alpha, .transform])
       if settledCollapsed {
         fullContent.isHidden = true
-        fullContent.alpha = 0.0
+        fullContent.alpha = 1.0
         fullContent.transform = .identity
       } else {
         fullContent.isHidden = false
@@ -1150,6 +1238,7 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
       }
     }
     if let fullChrome = fullChrome, fullChrome !== fullContent {
+      MWMarkViewMutated(fullChrome, .alpha)
       fullChrome.alpha = settledExpanded ? 1.0 : chromeAlpha
     }
 
@@ -1163,9 +1252,10 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
       miniContentAlpha = 1.0 - smoothstep(0.0, Self.miniContentFadeEnd, e)
     }
     if let miniLayer = miniLayer {
+      MWMarkViewMutated(miniLayer, [.hidden, .alpha])
       if miniContentAlpha <= 0.005 {
         miniLayer.isHidden = true
-        miniLayer.alpha = 0.0
+        miniLayer.alpha = 1.0
       } else {
         miniLayer.isHidden = false
         miniLayer.alpha = miniContentAlpha
@@ -1174,33 +1264,30 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
 
     // 6. Anchor handoff + shared element live interpolation
     if morphing, let sharedLayer = sharedLayer {
+      MWMarkViewMutated(sharedLayer, [.hidden, .alpha])
       sharedLayer.isHidden = false
       sharedLayer.alpha = 1.0
 
-      // Use `isHidden = true` in addition to `alpha = 0` so Fabric `invalidateLayer`
-      // (which resets `layer.opacity = 1.0` on layout/prop updates) can never flash hidden anchors.
-      fullCoverAnchor?.isHidden = true
-      fullCoverAnchor?.alpha = 0.0
-      fullMetaAnchor?.isHidden = true
-      fullMetaAnchor?.alpha = 0.0
-      fullPlayAnchor?.isHidden = true
-      fullPlayAnchor?.alpha = 0.0
-      miniCoverAnchor?.isHidden = true
-      miniCoverAnchor?.alpha = 0.0
-      miniMetaAnchor?.isHidden = true
-      miniMetaAnchor?.alpha = 0.0
-      miniPlayAnchor?.isHidden = true
-      miniPlayAnchor?.alpha = 0.0
+      // Use `isHidden = true` while keeping `alpha = 1.0` so Fabric `invalidateLayer`
+      // can never flash hidden anchors AND recycled views never inherit `alpha = 0`.
+      for anchor in [fullCoverAnchor, fullMetaAnchor, fullPlayAnchor, miniCoverAnchor, miniMetaAnchor, miniPlayAnchor].compactMap({ $0 }) {
+        MWMarkViewMutated(anchor, [.hidden, .alpha])
+        anchor.isHidden = true
+        anchor.alpha = 1.0
+      }
 
       // Keep all flying text strictly below sharedCover so artwork always occludes overlapping text.
-      sharedTitle?.layer.zPosition = 0
-      sharedArtist?.layer.zPosition = 0
-      sharedMiniCapsule?.layer.zPosition = 0
-      sharedMiniTitle?.layer.zPosition = 0
-      sharedMiniArtist?.layer.zPosition = 0
+      for textEl in [sharedTitle, sharedArtist, sharedMiniCapsule, sharedMiniTitle, sharedMiniArtist].compactMap({ $0 }) {
+        MWMarkViewMutated(textEl, [.hidden, .alpha, .transform, .layerZ, .mask])
+        textEl.layer.zPosition = 0
+      }
 
       // 6a. Shared Cover (outer shadow + inner continuous/circular corner clip)
       if let sharedCover = sharedCover {
+        MWMarkViewMutated(sharedCover, [.hidden, .alpha, .transform, .layerZ, .shadow, .cornerRadius, .clipsBounds])
+        if let sharedCoverClip = sharedCoverClip {
+          MWMarkViewMutated(sharedCoverClip, .cornerRadius)
+        }
         if sharedCover.bounds.width > 0, sharedCover.bounds.height > 0 {
           sharedCover.isHidden = false
           let curX = lerp(miniCoverRect.minX, fullCoverRect.minX, e)
@@ -1445,6 +1532,10 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
 
       // 6c. Shared Play/Pause button
       if let sharedPlay = sharedPlay {
+        MWMarkViewMutated(sharedPlay, [.hidden, .alpha, .transform, .layerZ])
+        if let sharedPlayBg = sharedPlayBg { MWMarkViewMutated(sharedPlayBg, .alpha) }
+        if let sharedPlayIconFull = sharedPlayIconFull { MWMarkViewMutated(sharedPlayIconFull, .alpha) }
+        if let sharedPlayIconMini = sharedPlayIconMini { MWMarkViewMutated(sharedPlayIconMini, .alpha) }
         if sharedPlay.bounds.width > 0, sharedPlay.bounds.height > 0 {
           sharedPlay.isHidden = false
           let curCenterX = lerp(miniPlayRect.midX, fullPlayRect.midX, e)
@@ -1464,27 +1555,22 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
         }
       }
     } else {
-      // Settled (e == 0 or e == 1): hide flight layer and restore real interactive anchors
+      // Settled (e == 0 or e == 1): hide flight layer (keep alpha = 1.0) and restore real interactive anchors
       if let sharedLayer = sharedLayer {
+        MWMarkViewMutated(sharedLayer, [.hidden, .alpha])
         sharedLayer.isHidden = true
-        sharedLayer.alpha = 0.0
+        sharedLayer.alpha = 1.0
       }
       if let sharedCover = sharedCover {
+        MWMarkViewMutated(sharedCover, [.shadow])
         sharedCover.layer.shadowOpacity = 0.0
         sharedCover.layer.shadowPath = nil
       }
-      fullCoverAnchor?.isHidden = false
-      fullCoverAnchor?.alpha = 1.0
-      fullMetaAnchor?.isHidden = false
-      fullMetaAnchor?.alpha = 1.0
-      fullPlayAnchor?.isHidden = false
-      fullPlayAnchor?.alpha = 1.0
-      miniCoverAnchor?.isHidden = false
-      miniCoverAnchor?.alpha = 1.0
-      miniMetaAnchor?.isHidden = false
-      miniMetaAnchor?.alpha = 1.0
-      miniPlayAnchor?.isHidden = false
-      miniPlayAnchor?.alpha = 1.0
+      for anchor in [fullCoverAnchor, fullMetaAnchor, fullPlayAnchor, miniCoverAnchor, miniMetaAnchor, miniPlayAnchor].compactMap({ $0 }) {
+        MWMarkViewMutated(anchor, [.hidden, .alpha])
+        anchor.isHidden = false
+        anchor.alpha = 1.0
+      }
     }
 
     CATransaction.commit()
@@ -1511,7 +1597,7 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
       surfaceBorderLayer.isHidden = true
       return
     }
-    let strokeWidth = max(1.0 / max(1.0, scale), 0.75)
+    let strokeWidth = max(1.0 / max(1.0, scale), 0.5)
     let insetRect = rect.insetBy(dx: strokeWidth * 0.5, dy: strokeWidth * 0.5)
     let baseAlpha: CGFloat = isDark ? 0.24 : 0.14
     let color = isDark
@@ -1536,6 +1622,7 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
     radius: CGFloat,
     alpha: CGFloat
   ) {
+    MWMarkViewMutated(shadowView, [.hidden, .alpha, .transform, .sublayer])
     guard let rect = rect, alpha > 0.005, rect.width > 2.0, rect.height > 2.0 else {
       shadowView.isHidden = true
       nativeShadowHostLayer.isHidden = true
@@ -1550,6 +1637,11 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
     let rectInShadow = surface.convert(rect, to: shadowView)
     let clampedRadius = min(radius, min(rectInShadow.width, rectInShadow.height) * 0.5)
     let pillPath = UIBezierPath(roundedRect: rectInShadow, cornerRadius: clampedRadius)
+    let shadowRect = rectInShadow.insetBy(dx: 0.5, dy: 0.5)
+    let shadowPath = UIBezierPath(
+      roundedRect: shadowRect,
+      cornerRadius: max(0.0, clampedRadius - 0.5)
+    )
 
     let outerBounds = shadowView.bounds.insetBy(dx: -120.0, dy: -120.0)
     let cutoutPath = UIBezierPath(rect: outerBounds)
@@ -1571,14 +1663,14 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
     nativeShadowAmbientLayer.shadowOffset = CGSize(width: 0, height: 2)
     nativeShadowAmbientLayer.shadowRadius = isDark ? 8.0 : 6.0
     nativeShadowAmbientLayer.shadowOpacity = isDark ? 0.36 : 0.11
-    nativeShadowAmbientLayer.shadowPath = pillPath.cgPath
+    nativeShadowAmbientLayer.shadowPath = shadowPath.cgPath
 
     nativeShadowKeyLayer.frame = shadowView.bounds
     nativeShadowKeyLayer.shadowColor = shadowColor
     nativeShadowKeyLayer.shadowOffset = CGSize(width: 0, height: isDark ? 12.0 : 10.0)
     nativeShadowKeyLayer.shadowRadius = isDark ? 24.0 : 22.0
     nativeShadowKeyLayer.shadowOpacity = isDark ? 0.56 : 0.17
-    nativeShadowKeyLayer.shadowPath = pillPath.cgPath
+    nativeShadowKeyLayer.shadowPath = shadowPath.cgPath
   }
 
   /// Renders hardware-accelerated UIVisualEffectView frosted glass outside `surfaceMaskLayer`
@@ -1589,6 +1681,7 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
     rect: CGRect?,
     radius: CGFloat
   ) {
+    MWMarkViewMutated(surfaceBlur, [.hidden, .alpha, .subview])
     guard let rect = rect, rect.width > 2.0, rect.height > 2.0 else {
       surfaceBlur.isHidden = true
       nativeBlurContainer.isHidden = true
@@ -1599,7 +1692,7 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
     if nativeBlurContainer.superview !== surfaceBlur {
       surfaceBlur.addSubview(nativeBlurContainer)
     }
-    if lastNativeBlurDark != isDark {
+    if lastNativeBlurDark != isDark || nativeBlurEffectView.effect == nil {
       lastNativeBlurDark = isDark
       let style: UIBlurEffect.Style = isDark ? .systemThinMaterialDark : .systemThinMaterialLight
       nativeBlurEffectView.effect = UIBlurEffect(style: style)
@@ -1612,8 +1705,10 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
     nativeBlurContainer.isHidden = false
     nativeBlurContainer.frame = rectInBlur
     nativeBlurContainer.layer.cornerRadius = clampedRadius
+    // Use `.circular` to match `UIBezierPath(roundedRect:cornerRadius:)` used by
+    // `surfaceMaskLayer`, `surfaceBorderLayer`, and `nativeShadowEvenOddMask` with zero corner divergence.
     if #available(iOS 13.0, *) {
-      nativeBlurContainer.layer.cornerCurve = .continuous
+      nativeBlurContainer.layer.cornerCurve = .circular
     }
     nativeBlurEffectView.frame = nativeBlurContainer.bounds
     nativeBlurTintView.frame = nativeBlurContainer.bounds
@@ -1638,6 +1733,7 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
   }
 
   private func applyTextRightClip(view: UIView, key: String, clipRightLocal: CGFloat) {
+    MWMarkViewMutated(view, .mask)
     let maxW = view.bounds.width
     let clamped = max(0.0, clipRightLocal)
     if clamped < maxW - 0.5 {
@@ -1747,7 +1843,7 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
     guard !retryScheduled, retryCount < 120 else { return }
     retryScheduled = true
     retryCount += 1
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.016) { [weak self] in
+    let runRetry: () -> Void = { [weak self] in
       guard let self = self else { return }
       self.retryScheduled = false
       guard self.enabled, self.hasTrack else { return }
@@ -1783,6 +1879,11 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
       } else {
         self.scheduleRetrySync()
       }
+    }
+    if retryCount == 1 {
+      DispatchQueue.main.async(execute: runRetry)
+    } else {
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.016, execute: runRetry)
     }
   }
 

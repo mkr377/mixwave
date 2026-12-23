@@ -214,12 +214,33 @@ const MINIMAL_PBXPROJ = `// !$*UTF8*$!
     const headerSrc = fs.readFileSync(path.join(NATIVE_DIR, 'MixWaveAuraViewLookup.h'), 'utf8');
     const auraSrc = fs.readFileSync(path.join(NATIVE_DIR, 'MixWaveAuraPlayerAnimator.swift'), 'utf8');
     const classicSrc = fs.readFileSync(path.join(NATIVE_DIR, 'MixWaveClassicPullAnimator.swift'), 'utf8');
+    const miniPlayerSrc = fs.readFileSync(path.join(ROOT, 'src', 'components', 'MiniPlayer.tsx'), 'utf8');
+    const auraHostSrc = fs.readFileSync(path.join(ROOT, 'src', 'components', 'AuraPlayerHost.tsx'), 'utf8');
+    const playerContentSrc = fs.readFileSync(
+      path.join(ROOT, 'src', 'components', 'PlayerScreenContent.tsx'),
+      'utf8',
+    );
+
     expect(headerSrc).toContain('MWReactIsTouchHandlerGesture');
+    expect(headerSrc).toContain('MWCancelAndResetTouchHandlerGesture');
+    expect(headerSrc).toContain('MWMarkViewMutated');
     expect(bridgeSrc).toContain('MWReactIsTouchHandlerGesture');
+    expect(bridgeSrc).toContain('prepareForRecycle');
+    expect(bridgeSrc).toContain('MWRestoreMutatedView');
     expect(auraSrc).toContain('hypot(translation.x, translation.y)');
     expect(classicSrc).toContain('hypot(translation.x, translation.y)');
     expect(auraSrc).toContain('MWReactIsTouchHandlerGesture');
     expect(classicSrc).toContain('MWReactIsTouchHandlerGesture');
+    expect(auraSrc).toContain('MWCancelAndResetTouchHandlerGesture');
+    expect(classicSrc).toContain('MWCancelAndResetTouchHandlerGesture');
+    expect(classicSrc).toContain('scheduleDismissFailsafe');
     expect(auraSrc).toContain('surfaceMaskObservation');
+    expect(auraSrc).toContain('surface.window != nil');
+    expect(auraSrc).toContain('scheduleCoalescedLayoutSync');
+    expect(auraSrc).toContain('nativeBlurContainer.layer.cornerCurve = .circular');
+    expect(miniPlayerSrc).toContain('vinylRotator');
+    expect(miniPlayerSrc).toContain('auraHostedSurfaceIOS');
+    expect(auraHostSrc).toContain('iosAnchoredOnTabRef');
+    expect(playerContentSrc).toContain("Platform.OS === 'android'");
   });
 });

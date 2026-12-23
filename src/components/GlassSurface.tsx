@@ -1,4 +1,4 @@
-import React, { useCallback, useRef, useState, type ReactNode } from 'react';
+import React, { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   Platform,
   StyleSheet,
@@ -49,21 +49,35 @@ export function GlassSurface({
   const useAndroidBlur = isAndroid && blurOnAndroid;
 
   // On iOS Fabric, expo-blur's BlurEffectView sets its UIVisualEffect inside `draw(_:)`.
-  // When `setIntensity` arrives before the view gets a non-zero frame, `setNeedsDisplay()`
-  // is dropped and `effect` stays `nil` (translucent without blur). Nudging intensity by 1
-  // once after the first non-zero layout forces a real redraw.
-  const [iosBlurPrimed, setIosBlurPrimed] = useState(false);
+  // When `setIntensity` arrives before the view gets a non-zero frame (or after returning
+  // from a hidden state), `setNeedsDisplay()` can be dropped leaving `effect == nil`.
+  // Nudging intensity by 1 after first non-zero layout and when `blurActive` re-enables
+  // forces a real redraw so frosted glass never degrades to plain translucent tint.
+  const [iosBlurPhase, setIosBlurPhase] = useState(0);
   const iosPrimedRef = useRef(false);
+  const prevBlurActiveRef = useRef(blurActive);
   const handleIOSLayout = useCallback((e: LayoutChangeEvent) => {
     if (iosPrimedRef.current) return;
     const { width, height } = e.nativeEvent.layout;
     if (width > 1 && height > 1) {
       iosPrimedRef.current = true;
       requestAnimationFrame(() => {
-        setIosBlurPrimed(true);
+        setIosBlurPhase((p) => p + 1);
       });
     }
   }, []);
+
+  useEffect(() => {
+    const wasActive = prevBlurActiveRef.current;
+    prevBlurActiveRef.current = blurActive;
+    if (isIOS && !wasActive && blurActive && iosPrimedRef.current) {
+      const raf = requestAnimationFrame(() => {
+        setIosBlurPhase((p) => p + 1);
+      });
+      return () => cancelAnimationFrame(raf);
+    }
+    return undefined;
+  }, [blurActive, isIOS]);
 
   const resolvedBg = isIOS
     ? isDark
@@ -84,7 +98,7 @@ export function GlassSurface({
         : colors.glassTint;
   const iosTargetIntensity = Math.min(intensity, 42);
   const resolvedIntensity = isIOS
-    ? iosBlurPrimed
+    ? iosBlurPhase % 2 === 1
       ? iosTargetIntensity
       : Math.max(1, iosTargetIntensity - 1)
     : useAndroidBlur

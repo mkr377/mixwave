@@ -675,29 +675,31 @@ export function MiniPlayer({
                   <Animated.View
                     pointerEvents="none"
                     style={[
-                      styles.vinylDisc,
+                      styles.vinylRotator,
                       { transform: [{ rotate: vinylRotate }] },
                     ]}
                   >
-                    <View pointerEvents="none" style={styles.vinylGroove}>
-                      <View
-                        nativeID={auraHosted ? 'mixwave-aura-mini-cover-visual' : undefined}
-                        collapsable={false}
-                        pointerEvents="none"
-                        style={styles.vinylCover}
-                      >
-                        <CoverImage
-                          uri={coverUri}
-                          fallbackUris={fallbackCoverUris}
-                          sizeHint="thumb"
+                    <View pointerEvents="none" style={styles.vinylDisc}>
+                      <View pointerEvents="none" style={styles.vinylGroove}>
+                        <View
+                          nativeID={auraHosted ? 'mixwave-aura-mini-cover-visual' : undefined}
+                          collapsable={false}
+                          pointerEvents="none"
                           style={styles.vinylCover}
-                          fallbackIcon="musical-notes"
-                          fallbackIconSize={16}
-                          fallbackIconColor="rgba(255, 255, 255, 0.75)"
-                        />
+                        >
+                          <CoverImage
+                            uri={coverUri}
+                            fallbackUris={fallbackCoverUris}
+                            sizeHint="thumb"
+                            style={styles.vinylCover}
+                            fallbackIcon="musical-notes"
+                            fallbackIconSize={16}
+                            fallbackIconColor="rgba(255, 255, 255, 0.75)"
+                          />
+                        </View>
                       </View>
+                      <View pointerEvents="none" style={styles.vinylSpindle} />
                     </View>
-                    <View pointerEvents="none" style={styles.vinylSpindle} />
                   </Animated.View>
                 </View>
 
@@ -891,7 +893,11 @@ export function MiniPlayer({
     <View
       nativeID="mixwave-aura-mini-surface"
       collapsable={false}
-      style={[styles.auraHostedSurface, { borderRadius: surfaceRadius }]}
+      style={
+        isIOS
+          ? styles.auraHostedSurfaceIOS
+          : [styles.auraHostedSurface, { borderRadius: surfaceRadius }]
+      }
     >
       {cardContent}
     </View>
@@ -977,6 +983,9 @@ const styles = StyleSheet.create({
   auraHostedSurface: {
     marginHorizontal: 0,
     overflow: 'hidden',
+  },
+  auraHostedSurfaceIOS: {
+    marginHorizontal: 0,
   },
   cardWrap: {
     position: 'relative',
@@ -1133,22 +1142,30 @@ const styles = StyleSheet.create({
     height: CAPSULE_HEIGHT,
     minWidth: 0,
   },
+  vinylRotator: {
+    width: VINYL_DISC_SIZE,
+    height: VINYL_DISC_SIZE,
+    zIndex: 2,
+    elevation: 2,
+  },
   vinylDisc: {
     width: VINYL_DISC_SIZE,
     height: VINYL_DISC_SIZE,
     borderRadius: VINYL_DISC_SIZE / 2,
+    overflow: 'hidden',
+    ...(Platform.OS === 'ios' ? { borderCurve: 'circular' as const } : null),
     backgroundColor: '#141417',
     borderWidth: 1,
     borderColor: 'rgba(255, 255, 255, 0.14)',
     alignItems: 'center',
     justifyContent: 'center',
-    zIndex: 2,
-    elevation: 2,
   },
   vinylGroove: {
     width: 40,
     height: 40,
     borderRadius: 20,
+    overflow: 'hidden',
+    ...(Platform.OS === 'ios' ? { borderCurve: 'circular' as const } : null),
     borderWidth: 1,
     borderColor: 'rgba(255, 255, 255, 0.10)',
     alignItems: 'center',
@@ -1159,12 +1176,15 @@ const styles = StyleSheet.create({
     height: 32,
     borderRadius: 16,
     overflow: 'hidden',
+    ...(Platform.OS === 'ios' ? { borderCurve: 'circular' as const } : null),
   },
   vinylSpindle: {
     position: 'absolute',
     width: 6,
     height: 6,
     borderRadius: 3,
+    overflow: 'hidden',
+    ...(Platform.OS === 'ios' ? { borderCurve: 'circular' as const } : null),
     backgroundColor: '#141417',
     borderWidth: 1,
     borderColor: 'rgba(255, 255, 255, 0.35)',

@@ -37,6 +37,7 @@ final class MixWaveAuraPlayerModule: RCTEventEmitter {
   }
 
   override func startObserving() {
+    MixWaveAuraPlayerModule.sharedInstance = self
     hasListeners = true
   }
 
@@ -60,12 +61,13 @@ final class MixWaveAuraPlayerModule: RCTEventEmitter {
   static func emitClassicPlayerDismiss() {
     DispatchQueue.main.async {
       guard let instance = sharedInstance, instance.hasListeners else { return }
-      instance.sendEvent(withName: "onIOSClassicPlayerDismiss", body: nil)
+      instance.sendEvent(withName: "onIOSClassicPlayerDismiss", body: [:])
     }
   }
 
   @objc(configureAuraPlayerHost:)
   func configureAuraPlayerHost(_ config: NSDictionary) {
+    MixWaveAuraPlayerModule.sharedInstance = self
     let enabled = (config["enabled"] as? Bool) ?? false
     let hasTrack = (config["hasTrack"] as? Bool) ?? false
     let isDark = (config["isDark"] as? Bool) ?? true
@@ -93,11 +95,13 @@ final class MixWaveAuraPlayerModule: RCTEventEmitter {
 
   @objc(setAuraPlayerExpanded:animated:)
   func setAuraPlayerExpanded(_ expanded: Bool, animated: Bool) {
+    MixWaveAuraPlayerModule.sharedInstance = self
     MixWaveAuraPlayerAnimator.shared.setExpanded(expanded, animated: animated)
   }
 
   @objc(configureClassicPlayerPull:modalBlocked:)
   func configureClassicPlayerPull(_ enabled: Bool, modalBlocked: Bool) {
+    MixWaveAuraPlayerModule.sharedInstance = self
     MixWaveClassicPullAnimator.shared.configure(enabled: enabled, modalBlocked: modalBlocked)
   }
 }

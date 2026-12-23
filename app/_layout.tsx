@@ -275,6 +275,7 @@ function RootNavigator(): React.ReactElement {
           options={{
             presentation: isMobileNative && !isDesktop ? 'transparentModal' : 'fullScreenModal',
             animation: 'slide_from_bottom',
+            gestureEnabled: !(isMobileNative && !isDesktop),
             contentStyle: {
               backgroundColor:
                 isMobileNative && !isDesktop ? 'transparent' : colors.bgGrouped,

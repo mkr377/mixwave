@@ -881,7 +881,9 @@ export function PlayerScreenContent({
     const token = pullListenerTokenRef.current;
     if (!token) return undefined;
     closingBySwipeRef.current = false;
-    onSetClassicRouteAnimation?.('slide_from_bottom');
+    if (Platform.OS === 'android') {
+      onSetClassicRouteAnimation?.('slide_from_bottom');
+    }
     activeMobileClassicPulls.set(token, showQueueRef.current || showPlaylistPickerRef.current);
     syncMobileClassicPullState();
     return () => {
@@ -919,10 +921,18 @@ export function PlayerScreenContent({
         activeMobileClassicPulls.delete(token);
         syncMobileClassicPullState();
       }
-      onSetClassicRouteAnimation?.('none');
-      requestAnimationFrame(() => {
+      if (Platform.OS === 'android') {
+        onSetClassicRouteAnimation?.('none');
+        requestAnimationFrame(() => {
+          closePlayerRef.current();
+        });
+      } else {
+        // On iOS `transparentModal`, switching stackAnimation to 'none' right before
+        // router.back() can trigger a react-native-screens v4 / Fabric UIKit touch-lock
+        // bug. Since MixWaveClassicPullAnimator already hides sheet & scrim, calling
+        // router.back() directly runs a clean transparent dismiss with zero visual flash.
         closePlayerRef.current();
-      });
+      }
     });
   }, [
     androidRouteFocused,
