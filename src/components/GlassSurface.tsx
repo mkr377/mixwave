@@ -61,9 +61,7 @@ export function GlassSurface({
     const { width, height } = e.nativeEvent.layout;
     if (width > 1 && height > 1) {
       iosPrimedRef.current = true;
-      requestAnimationFrame(() => {
-        setIosBlurPhase((p) => p + 1);
-      });
+      setIosBlurPhase((p) => p + 1);
     }
   }, []);
 
@@ -80,9 +78,13 @@ export function GlassSurface({
   }, [blurActive, isIOS]);
 
   const resolvedBg = isIOS
-    ? isDark
-      ? 'rgba(28, 28, 30, 0.28)'
-      : 'rgba(255, 255, 255, 0.30)'
+    ? iosBlurPhase === 0
+      ? isDark
+        ? 'rgba(30, 30, 34, 0.72)'
+        : 'rgba(248, 248, 250, 0.72)'
+      : isDark
+        ? 'rgba(28, 28, 30, 0.28)'
+        : 'rgba(255, 255, 255, 0.30)'
     : useAndroidBlur
       ? blurActive
         ? isDark
@@ -127,7 +129,7 @@ export function GlassSurface({
           blurReductionFactor={useAndroidBlur ? 2.5 : undefined}
           tint={resolvedTint}
           experimentalBlurMethod={useAndroidBlur ? 'dimezisBlurView' : undefined}
-          style={StyleSheet.absoluteFill}
+          style={useAndroidBlur ? styles.androidBlurBleed : StyleSheet.absoluteFill}
           pointerEvents="none"
         />
       ) : null}
@@ -155,5 +157,15 @@ const styles = StyleSheet.create({
     ...StyleSheet.absoluteFillObject,
     borderWidth: StyleSheet.hairlineWidth,
     opacity: 0.5,
+  },
+  // Match Aura's full-width BlurView (`left/right: -12` = `-spacing.md`) so BlurView 2.x's
+  // width-based SizeScaler computes the exact same downscale factor in Classic and Aura,
+  // while vertical -24dp bleed prevents RenderEffectBlur MIRROR edge artifacts.
+  androidBlurBleed: {
+    position: 'absolute',
+    top: -24,
+    bottom: -24,
+    left: -12,
+    right: -12,
   },
 });

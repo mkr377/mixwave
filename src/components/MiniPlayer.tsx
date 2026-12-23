@@ -47,6 +47,49 @@ const SWIPE_VELOCITY_MIN_DX = 24;
 const SWIPE_OPEN_GUARD_MS = 280;
 const DEFAULT_SWIPE_WIDTH = 240;
 
+// Module-level shared vinyl spin clock so unmounting/remounting MiniPlayer across
+// Aura <-> Classic mode switches (including iOS 4-frame staging overlap) preserves the
+// exact disc angle with zero reset or async stopAnimation lag.
+const sharedVinylClock = {
+  baseFraction: 0,
+  runningSinceMs: null as number | null,
+  activeSpinners: 0,
+};
+
+function normalizeSpinFraction(value: number): number {
+  return ((value % 1) + 1) % 1;
+}
+
+function getSharedVinylFraction(nowMs = Date.now()): number {
+  if (sharedVinylClock.runningSinceMs === null) {
+    return sharedVinylClock.baseFraction;
+  }
+  const elapsed = Math.max(0, nowMs - sharedVinylClock.runningSinceMs);
+  return normalizeSpinFraction(
+    sharedVinylClock.baseFraction + elapsed / VINYL_SPIN_DURATION_MS,
+  );
+}
+
+function acquireSharedVinylSpin(nowMs = Date.now()): number {
+  const current = getSharedVinylFraction(nowMs);
+  if (sharedVinylClock.activeSpinners === 0) {
+    sharedVinylClock.baseFraction = current;
+    sharedVinylClock.runningSinceMs = nowMs;
+  }
+  sharedVinylClock.activeSpinners += 1;
+  return current;
+}
+
+function releaseSharedVinylSpin(nowMs = Date.now()): number {
+  const current = getSharedVinylFraction(nowMs);
+  sharedVinylClock.activeSpinners = Math.max(0, sharedVinylClock.activeSpinners - 1);
+  if (sharedVinylClock.activeSpinners === 0) {
+    sharedVinylClock.baseFraction = current;
+    sharedVinylClock.runningSinceMs = null;
+  }
+  return current;
+}
+
 function findLibraryCover(
   track: UnifiedTrack | null | undefined,
   favorites: UnifiedTrack[],
@@ -239,8 +282,11 @@ export function MiniPlayer({
   const playlists = useLibraryStore((s) => s.playlists);
   const webVolRef = useRef<View | null>(null);
 
-  const spinValue = useRef(new Animated.Value(0)).current;
-  const spinFractionRef = useRef(0);
+  const spinValueRef = useRef<Animated.Value | null>(null);
+  if (spinValueRef.current === null) {
+    spinValueRef.current = new Animated.Value(getSharedVinylFraction());
+  }
+  const spinValue = spinValueRef.current;
   const lastOpenPlayerAtRef = useRef(0);
   const swipeX = useRef(new Animated.Value(0)).current;
   const [optimisticTrack, setOptimisticTrack] = useState<UnifiedTrack | null>(null);
@@ -486,26 +532,26 @@ export function MiniPlayer({
     };
   }, []);
 
+  const hasTrack = Boolean(track);
+
   useEffect(() => {
-    if (!isCapsule || !track) {
+    const shouldSpin = isCapsule && hasTrack && isPlaying && !hidden && isAppActive;
+    if (!shouldSpin) {
       spinValue.stopAnimation();
-      return;
-    }
-    if (!isPlaying || hidden || !isAppActive) {
-      spinValue.stopAnimation((val) => {
-        spinFractionRef.current = ((val % 1) + 1) % 1;
-      });
+      spinValue.setValue(getSharedVinylFraction());
       return;
     }
 
     let cancelled = false;
     const useNativeDriver = Platform.OS !== 'web';
+    const initialFraction = acquireSharedVinylSpin();
 
     const startCycle = (fromFraction: number) => {
       if (cancelled) return;
-      const start = ((fromFraction % 1) + 1) % 1;
+      const normalized = normalizeSpinFraction(fromFraction);
+      const start = 1 - normalized < 0.002 ? 0 : normalized;
       spinValue.setValue(start);
-      const remaining = Math.max(200, Math.round((1 - start) * VINYL_SPIN_DURATION_MS));
+      const remaining = Math.max(16, Math.round((1 - start) * VINYL_SPIN_DURATION_MS));
       Animated.timing(spinValue, {
         toValue: 1,
         duration: remaining,
@@ -513,20 +559,19 @@ export function MiniPlayer({
         useNativeDriver,
       }).start(({ finished }) => {
         if (!finished || cancelled) return;
-        spinFractionRef.current = 0;
         startCycle(0);
       });
     };
 
-    startCycle(spinFractionRef.current);
+    startCycle(initialFraction);
 
     return () => {
       cancelled = true;
-      spinValue.stopAnimation((val) => {
-        spinFractionRef.current = ((val % 1) + 1) % 1;
-      });
+      const stoppedFraction = releaseSharedVinylSpin();
+      spinValue.stopAnimation();
+      spinValue.setValue(stoppedFraction);
     };
-  }, [hidden, isAppActive, isCapsule, isPlaying, spinValue, track]);
+  }, [hasTrack, hidden, isAppActive, isCapsule, isPlaying, spinValue]);
 
   if (!displayTrack) return null;
 
@@ -902,7 +947,7 @@ export function MiniPlayer({
         onLayout={
           onSurfaceHeightChange
             ? (e) => {
-                const h = Math.round(e.nativeEvent.layout.height);
+                const h = e.nativeEvent.layout.height;
                 if (h > 20) onSurfaceHeightChange(h);
               }
             : undefined
@@ -953,9 +998,13 @@ const styles = StyleSheet.create({
   auraHostedSurface: {
     marginHorizontal: 0,
     overflow: 'hidden',
+    // Reserve the exact same 1px inset as classic GlassSurface's `borderWidth: hairlineWidth`
+    // so cover, text, play button, and card height sit at identical coordinates across modes.
+    padding: StyleSheet.hairlineWidth,
   },
   auraHostedSurfaceIOS: {
     marginHorizontal: 0,
+    padding: StyleSheet.hairlineWidth,
   },
   cardWrap: {
     position: 'relative',

@@ -1,5 +1,5 @@
 import '../src/platform/androidBackgroundFetch';
-import React, { useEffect, useLayoutEffect, useMemo, useRef } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Alert, Animated, Easing, NativeModules, Platform, StyleSheet, View } from 'react-native';
 import { Stack, usePathname } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
@@ -217,8 +217,72 @@ function RootNavigator(): React.ReactElement {
   const { isDesktop } = useResponsive();
   const playerDismissAnimation = useSettingsStore((s) => s.playerDismissAnimation);
   const isMobileNative = Platform.OS === 'android' || Platform.OS === 'ios';
+  const isIOS = Platform.OS === 'ios';
   const useAuraPlayerDismiss =
     isMobileNative && !isDesktop && playerDismissAnimation === 'aura';
+
+  // On iOS, overlap AuraPlayerHost and GlobalMobileMiniPlayer for 3 frames (~50ms) across
+  // mode toggles so the outgoing live UIVisualEffectView covers the 1-frame mount/prime window
+  // of the incoming frosted glass surface with zero transparent flash.
+  const [iosHandoffKeepAura, setIosHandoffKeepAura] = useState(false);
+  const [iosHandoffKeepClassic, setIosHandoffKeepClassic] = useState(false);
+  const prevUseAuraRef = useRef(useAuraPlayerDismiss);
+
+  const modeJustSwitchedToAura =
+    isIOS && !isDesktop && !prevUseAuraRef.current && useAuraPlayerDismiss;
+  const modeJustSwitchedToClassic =
+    isIOS && !isDesktop && prevUseAuraRef.current && !useAuraPlayerDismiss;
+
+  const renderAura =
+    useAuraPlayerDismiss || iosHandoffKeepAura || modeJustSwitchedToClassic;
+  const renderClassic =
+    !useAuraPlayerDismiss || iosHandoffKeepClassic || modeJustSwitchedToAura;
+  // While the outgoing host stays at opacity 1, stage the incoming host at opacity 0.01
+  // (invisible on 8-bit displays yet still triggers UIKit layout + UIVisualEffectView draw),
+  // then atomically reveal the incoming host and unmount the outgoing one in a single commit.
+  const iosAuraStaging =
+    isIOS && !isDesktop && useAuraPlayerDismiss && renderClassic;
+  const iosClassicStaging =
+    isIOS && !isDesktop && !useAuraPlayerDismiss && renderAura;
+
+  useLayoutEffect(() => {
+    if (!isIOS || isDesktop) {
+      prevUseAuraRef.current = useAuraPlayerDismiss;
+      return;
+    }
+    const prev = prevUseAuraRef.current;
+    prevUseAuraRef.current = useAuraPlayerDismiss;
+    if (prev === useAuraPlayerDismiss) return;
+
+    if (useAuraPlayerDismiss) {
+      setIosHandoffKeepAura(false);
+      setIosHandoffKeepClassic(true);
+    } else {
+      setIosHandoffKeepClassic(false);
+      setIosHandoffKeepAura(true);
+    }
+
+    let raf1 = 0;
+    let raf2 = 0;
+    let raf3 = 0;
+    let raf4 = 0;
+    raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => {
+        raf3 = requestAnimationFrame(() => {
+          raf4 = requestAnimationFrame(() => {
+            setIosHandoffKeepAura(false);
+            setIosHandoffKeepClassic(false);
+          });
+        });
+      });
+    });
+    return () => {
+      cancelAnimationFrame(raf1);
+      cancelAnimationFrame(raf2);
+      cancelAnimationFrame(raf3);
+      cancelAnimationFrame(raf4);
+    };
+  }, [isDesktop, isIOS, useAuraPlayerDismiss]);
   useEffect(() => {
     setPlaybackFailureHandler((track) => {
       Alert.alert(
@@ -240,7 +304,7 @@ function RootNavigator(): React.ReactElement {
     };
   }, []);
   return (
-    <View style={styles.root}>
+    <View nativeID="mixwave-root-container" collapsable={false} style={styles.root}>
       <Stack
         screenOptions={{
           headerShown: false,
@@ -284,7 +348,40 @@ function RootNavigator(): React.ReactElement {
           }}
         />
       </Stack>
-      {useAuraPlayerDismiss ? <AuraPlayerHost /> : <GlobalMobileMiniPlayer />}
+      {isIOS && !isDesktop ? (
+        <>
+          {renderClassic ? (
+            <View
+              key="classic-mini"
+              pointerEvents={iosClassicStaging ? 'none' : 'box-none'}
+              style={[
+                styles.iosMiniSlot,
+                styles.iosClassicSlotZ,
+                iosClassicStaging ? styles.iosStagingOpacity : null,
+              ]}
+            >
+              <GlobalMobileMiniPlayer />
+            </View>
+          ) : null}
+          {renderAura ? (
+            <View
+              key="aura-host"
+              pointerEvents={iosAuraStaging ? 'none' : 'box-none'}
+              style={[
+                styles.iosMiniSlot,
+                styles.iosAuraSlotZ,
+                iosAuraStaging ? styles.iosStagingOpacity : null,
+              ]}
+            >
+              <AuraPlayerHost />
+            </View>
+          ) : null}
+        </>
+      ) : useAuraPlayerDismiss ? (
+        <AuraPlayerHost />
+      ) : (
+        <GlobalMobileMiniPlayer />
+      )}
     </View>
   );
 }
@@ -299,6 +396,18 @@ const styles = StyleSheet.create({
     right: 0,
     zIndex: 50,
     elevation: 24,
+  },
+  iosMiniSlot: {
+    ...StyleSheet.absoluteFillObject,
+  },
+  iosClassicSlotZ: {
+    zIndex: 50,
+  },
+  iosAuraSlotZ: {
+    zIndex: 60,
+  },
+  iosStagingOpacity: {
+    opacity: 0.01,
   },
 });
 
