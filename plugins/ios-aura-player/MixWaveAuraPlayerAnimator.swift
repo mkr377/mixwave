@@ -152,12 +152,11 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
     view.isUserInteractionEnabled = false
     return view
   }()
-  private let nativeBlurTintView: UIView = {
-    let view = UIView()
-    view.isUserInteractionEnabled = false
-    return view
-  }()
+  private var nativeBlurAnimator: UIViewPropertyAnimator?
+  private var nativeBlurNeedsRebuild: Bool = true
+  private var blurPostAttachRebuildScheduled: Bool = false
   private var lastNativeBlurDark: Bool?
+  private static let classicBlurFraction: CGFloat = 0.42
   private var textMaskLayers: [String: CAShapeLayer] = [:]
 
   // Gesture & layout observers
@@ -211,7 +210,12 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
     nativeShadowHostLayer.addSublayer(nativeShadowKeyLayer)
     nativeShadowHostLayer.addSublayer(nativeShadowAmbientLayer)
     nativeBlurContainer.addSubview(nativeBlurEffectView)
-    nativeBlurContainer.addSubview(nativeBlurTintView)
+    NotificationCenter.default.addObserver(
+      self,
+      selector: #selector(handleAppDidBecomeActive),
+      name: UIApplication.didBecomeActiveNotification,
+      object: nil
+    )
   }
 
   func configure(
@@ -253,6 +257,11 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
         self.expectedSurfaceMaskActive = false
         self.surfaceBorderLayer.removeFromSuperlayer()
         self.nativeShadowHostLayer.removeFromSuperlayer()
+        self.nativeBlurAnimator?.stopAnimation(true)
+        self.nativeBlurAnimator = nil
+        self.nativeBlurEffectView.effect = nil
+        self.nativeBlurNeedsRebuild = true
+        self.blurPostAttachRebuildScheduled = false
         self.nativeBlurContainer.removeFromSuperview()
         self.lastNativeBlurDark = nil
         for box in self.viewCache.values {
@@ -1302,16 +1311,13 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
           sharedCover.layer.zPosition = 20
 
           let cornerPx: CGFloat
-          let useCircle: Bool
           if isCapsule {
             let fullHalfMin = max(1.0, min(fullCoverRect.width, fullCoverRect.height) * 0.5)
             let fullFraction = clamp(fullCoverRadiusPt / fullHalfMin, min: 0.0, max: 1.0)
             let rectBlend = smoothstep(0.14, 0.90, e)
             let curFraction = lerp(1.0, fullFraction, rectBlend)
-            useCircle = curFraction >= 0.992
             cornerPx = min(sharedCover.bounds.width, sharedCover.bounds.height) * 0.5 * curFraction
           } else {
-            useCircle = false
             let visualRadius = lerp(miniCoverRadiusPt, fullCoverRadiusPt, e)
             cornerPx = visualRadius / min(scaleX, scaleY)
           }
@@ -1320,7 +1326,7 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
           clipTarget.layer.masksToBounds = true
           clipTarget.layer.cornerRadius = cornerPx
           if #available(iOS 13.0, *) {
-            clipTarget.layer.cornerCurve = useCircle ? .circular : .continuous
+            clipTarget.layer.cornerCurve = .circular
           }
 
           // Smooth artwork shadow transition matching PlayerScreenContent coverWrap on iOS
@@ -1332,10 +1338,7 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
             sharedCover.layer.shadowOffset = CGSize(width: 0, height: 12)
             sharedCover.layer.shadowRadius = 18
             sharedCover.layer.shadowOpacity = targetShadowOpacity * Float(shadowFactor)
-            sharedCover.layer.shadowPath = UIBezierPath(
-              roundedRect: sharedCover.bounds,
-              cornerRadius: cornerPx
-            ).cgPath
+            sharedCover.layer.shadowPath = circularRoundedRectPath(sharedCover.bounds, radius: cornerPx)
           }
         } else {
           sharedCover.isHidden = true
@@ -1576,6 +1579,22 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
     CATransaction.commit()
   }
 
+  /// Builds an exact circular-arc rounded rect CGPath (`CGPath(roundedRect:...)`), matching
+  /// React Native's default `BorderCurve::Circular` and `CALayer.cornerCurve = .circular`.
+  /// Avoids UIKit's continuous rounded-rect Bezier helper, whose super-ellipse math collapses
+  /// a 66pt card with r=22pt into a full r=33pt pill and causes double outlines against `CALayer`.
+  private func circularRoundedRectPath(_ rect: CGRect, radius: CGFloat) -> CGPath {
+    let safeW = max(0.0, rect.width)
+    let safeH = max(0.0, rect.height)
+    let safeRect = CGRect(x: rect.minX, y: rect.minY, width: safeW, height: safeH)
+    let safeMaxCorner = max(0.0, min(safeW, safeH) * 0.5 - 0.001)
+    let r = max(0.0, min(radius, safeMaxCorner))
+    if r <= 0.01 || safeW <= 0.01 || safeH <= 0.01 {
+      return CGPath(rect: safeRect, transform: nil)
+    }
+    return CGPath(roundedRect: safeRect, cornerWidth: r, cornerHeight: r, transform: nil)
+  }
+
   private func applySurfaceBoundary(
     surface: UIView,
     rect: CGRect,
@@ -1584,7 +1603,7 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
     scale: CGFloat
   ) {
     let clampedRadius = min(radius, min(rect.width, rect.height) * 0.5)
-    let maskPath = UIBezierPath(roundedRect: rect, cornerRadius: clampedRadius).cgPath
+    let maskPath = circularRoundedRectPath(rect, radius: clampedRadius)
     surfaceMaskLayer.frame = surface.bounds
     surfaceMaskLayer.path = maskPath
     if surface.layer.mask !== surfaceMaskLayer {
@@ -1597,20 +1616,19 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
       surfaceBorderLayer.isHidden = true
       return
     }
-    let strokeWidth = max(1.0 / max(1.0, scale), 0.5)
+    // Match classic GlassSurface hairline highlight border (light: luminous white edge, dark: subtle white rim).
+    let strokeWidth = 1.0 / max(1.0, scale)
     let insetRect = rect.insetBy(dx: strokeWidth * 0.5, dy: strokeWidth * 0.5)
-    let baseAlpha: CGFloat = isDark ? 0.24 : 0.14
-    let color = isDark
-      ? UIColor(white: 1.0, alpha: borderAlpha * baseAlpha)
-      : UIColor(red: 15.0 / 255.0, green: 23.0 / 255.0, blue: 42.0 / 255.0, alpha: borderAlpha * baseAlpha)
+    let baseAlpha: CGFloat = isDark ? 0.22 : 0.78
+    let color = UIColor(white: 1.0, alpha: borderAlpha * baseAlpha)
     surfaceBorderLayer.isHidden = false
     surfaceBorderLayer.frame = surface.bounds
     surfaceBorderLayer.lineWidth = strokeWidth
     surfaceBorderLayer.strokeColor = color.cgColor
-    surfaceBorderLayer.path = UIBezierPath(
-      roundedRect: insetRect,
-      cornerRadius: max(0.0, clampedRadius - strokeWidth * 0.5)
-    ).cgPath
+    surfaceBorderLayer.path = circularRoundedRectPath(
+      insetRect,
+      radius: max(0.0, clampedRadius - strokeWidth * 0.5)
+    )
   }
 
   /// Renders a pixel-exact soft dual-layer shadow strictly outside the morphed pill/card rect
@@ -1636,45 +1654,47 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
     }
     let rectInShadow = surface.convert(rect, to: shadowView)
     let clampedRadius = min(radius, min(rectInShadow.width, rectInShadow.height) * 0.5)
-    let pillPath = UIBezierPath(roundedRect: rectInShadow, cornerRadius: clampedRadius)
+    let pillPath = circularRoundedRectPath(rectInShadow, radius: clampedRadius)
     let shadowRect = rectInShadow.insetBy(dx: 0.5, dy: 0.5)
-    let shadowPath = UIBezierPath(
-      roundedRect: shadowRect,
-      cornerRadius: max(0.0, clampedRadius - 0.5)
+    let shadowPath = circularRoundedRectPath(
+      shadowRect,
+      radius: max(0.0, clampedRadius - 0.5)
     )
 
     let outerBounds = shadowView.bounds.insetBy(dx: -120.0, dy: -120.0)
-    let cutoutPath = UIBezierPath(rect: outerBounds)
-    cutoutPath.append(pillPath)
+    let cutoutPath = CGMutablePath()
+    cutoutPath.addRect(outerBounds)
+    cutoutPath.addPath(pillPath)
 
     nativeShadowHostLayer.isHidden = false
     nativeShadowHostLayer.frame = shadowView.bounds
     nativeShadowHostLayer.opacity = Float(clamp(alpha, min: 0.0, max: 1.0))
 
     nativeShadowEvenOddMask.frame = shadowView.bounds
-    nativeShadowEvenOddMask.path = cutoutPath.cgPath
+    nativeShadowEvenOddMask.path = cutoutPath
 
     let shadowColor = isDark
       ? UIColor.black.cgColor
       : UIColor(red: 15.0 / 255.0, green: 23.0 / 255.0, blue: 42.0 / 255.0, alpha: 1.0).cgColor
 
+    // Match classic getIOSMiniPlayerFloatingShadow (CSS blurRadius / 2 ~= CALayer.shadowRadius).
     nativeShadowAmbientLayer.frame = shadowView.bounds
     nativeShadowAmbientLayer.shadowColor = shadowColor
     nativeShadowAmbientLayer.shadowOffset = CGSize(width: 0, height: 2)
-    nativeShadowAmbientLayer.shadowRadius = isDark ? 8.0 : 6.0
-    nativeShadowAmbientLayer.shadowOpacity = isDark ? 0.36 : 0.11
-    nativeShadowAmbientLayer.shadowPath = shadowPath.cgPath
+    nativeShadowAmbientLayer.shadowRadius = isDark ? 4.0 : 3.0
+    nativeShadowAmbientLayer.shadowOpacity = isDark ? 0.40 : 0.11
+    nativeShadowAmbientLayer.shadowPath = shadowPath
 
     nativeShadowKeyLayer.frame = shadowView.bounds
     nativeShadowKeyLayer.shadowColor = shadowColor
     nativeShadowKeyLayer.shadowOffset = CGSize(width: 0, height: isDark ? 12.0 : 10.0)
-    nativeShadowKeyLayer.shadowRadius = isDark ? 24.0 : 22.0
-    nativeShadowKeyLayer.shadowOpacity = isDark ? 0.56 : 0.17
-    nativeShadowKeyLayer.shadowPath = shadowPath.cgPath
+    nativeShadowKeyLayer.shadowRadius = isDark ? 14.0 : 13.0
+    nativeShadowKeyLayer.shadowOpacity = isDark ? 0.60 : 0.18
+    nativeShadowKeyLayer.shadowPath = shadowPath
   }
 
-  /// Renders hardware-accelerated UIVisualEffectView frosted glass outside `surfaceMaskLayer`
-  /// so iOS backdrop blur stays active at 120Hz and never degrades to plain translucent tint.
+  /// Renders hardware-accelerated UIVisualEffectView frosted glass outside `surfaceMaskLayer`,
+  /// matching classic `GlassSurface` (`expo-blur` `.light/.dark` at 42% intensity + matching tint).
   private func applyNativeBlur(
     surfaceBlur: UIView,
     surface: UIView,
@@ -1687,31 +1707,88 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
       nativeBlurContainer.isHidden = true
       return
     }
+    let wasHidden = surfaceBlur.isHidden || nativeBlurContainer.isHidden
+    let reattached = nativeBlurContainer.superview !== surfaceBlur
+    let wasZeroSize = nativeBlurContainer.bounds.width <= 1.0 || nativeBlurContainer.bounds.height <= 1.0
     surfaceBlur.isHidden = false
     surfaceBlur.alpha = 1.0
-    if nativeBlurContainer.superview !== surfaceBlur {
+    if reattached {
       surfaceBlur.addSubview(nativeBlurContainer)
-    }
-    if lastNativeBlurDark != isDark || nativeBlurEffectView.effect == nil {
-      lastNativeBlurDark = isDark
-      let style: UIBlurEffect.Style = isDark ? .systemThinMaterialDark : .systemThinMaterialLight
-      nativeBlurEffectView.effect = UIBlurEffect(style: style)
-      nativeBlurTintView.backgroundColor = isDark
-        ? UIColor(red: 28.0 / 255.0, green: 28.0 / 255.0, blue: 30.0 / 255.0, alpha: 0.22)
-        : UIColor(white: 1.0, alpha: 0.28)
     }
     let rectInBlur = surface.convert(rect, to: surfaceBlur)
     let clampedRadius = min(radius, min(rectInBlur.width, rectInBlur.height) * 0.5)
     nativeBlurContainer.isHidden = false
     nativeBlurContainer.frame = rectInBlur
+    nativeBlurContainer.backgroundColor = isDark
+      ? UIColor(red: 28.0 / 255.0, green: 28.0 / 255.0, blue: 30.0 / 255.0, alpha: 0.28)
+      : UIColor(white: 1.0, alpha: 0.30)
     nativeBlurContainer.layer.cornerRadius = clampedRadius
-    // Use `.circular` to match `UIBezierPath(roundedRect:cornerRadius:)` used by
-    // `surfaceMaskLayer`, `surfaceBorderLayer`, and `nativeShadowEvenOddMask` with zero corner divergence.
+    // `.circular` matches `circularRoundedRectPath` and React Native's default `BorderCurve::Circular`.
     if #available(iOS 13.0, *) {
       nativeBlurContainer.layer.cornerCurve = .circular
     }
     nativeBlurEffectView.frame = nativeBlurContainer.bounds
-    nativeBlurTintView.frame = nativeBlurContainer.bounds
+    if reattached || wasHidden || wasZeroSize || nativeBlurNeedsRebuild || lastNativeBlurDark != isDark || nativeBlurAnimator == nil {
+      rebuildNativeBlurEffect()
+      if (reattached || wasZeroSize) && !blurPostAttachRebuildScheduled {
+        blurPostAttachRebuildScheduled = true
+        DispatchQueue.main.async { [weak self] in
+          guard let self = self else { return }
+          self.blurPostAttachRebuildScheduled = false
+          guard self.enabled, self.hasTrack,
+                !self.nativeBlurContainer.isHidden,
+                self.nativeBlurContainer.window != nil,
+                self.nativeBlurContainer.bounds.width > 1.0,
+                self.nativeBlurContainer.bounds.height > 1.0 else { return }
+          self.rebuildNativeBlurEffect()
+        }
+      }
+    }
+  }
+
+  private func rebuildNativeBlurEffect() {
+    guard nativeBlurContainer.window != nil,
+          !nativeBlurContainer.isHidden,
+          nativeBlurContainer.bounds.width > 1.0,
+          nativeBlurContainer.bounds.height > 1.0 else {
+      nativeBlurNeedsRebuild = true
+      DispatchQueue.main.async { [weak self] in
+        guard let self = self, self.enabled, self.hasTrack, self.nativeBlurNeedsRebuild else { return }
+        if self.nativeBlurContainer.window != nil && !self.nativeBlurContainer.isHidden {
+          self.rebuildNativeBlurEffect()
+        }
+      }
+      return
+    }
+    nativeBlurContainer.layoutIfNeeded()
+    nativeBlurAnimator?.stopAnimation(true)
+    nativeBlurAnimator = nil
+    let style: UIBlurEffect.Style = isDark ? .dark : .light
+    let targetEffect = UIBlurEffect(style: style)
+    CATransaction.begin()
+    CATransaction.setDisableActions(false)
+    nativeBlurEffectView.effect = nil
+    let animator = UIViewPropertyAnimator(duration: 1.0, curve: .linear) { [weak self] in
+      self?.nativeBlurEffectView.effect = targetEffect
+    }
+    animator.pausesOnCompletion = true
+    animator.fractionComplete = Self.classicBlurFraction
+    CATransaction.commit()
+    nativeBlurAnimator = animator
+    lastNativeBlurDark = isDark
+    nativeBlurNeedsRebuild = false
+  }
+
+  @objc private func handleAppDidBecomeActive() {
+    runOnMain {
+      self.nativeBlurNeedsRebuild = true
+      guard self.enabled, self.hasTrack,
+            !self.nativeBlurContainer.isHidden,
+            self.nativeBlurContainer.superview != nil,
+            self.nativeBlurContainer.bounds.width > 1.0,
+            self.nativeBlurContainer.bounds.height > 1.0 else { return }
+      self.rebuildNativeBlurEffect()
+    }
   }
 
   /// Places `view` (whose untransformed `center` is set by Yoga) so its transformed top-left lands at `(x, y)`

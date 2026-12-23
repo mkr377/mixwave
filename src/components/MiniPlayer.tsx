@@ -243,7 +243,6 @@ export function MiniPlayer({
   const spinFractionRef = useRef(0);
   const lastOpenPlayerAtRef = useRef(0);
   const swipeX = useRef(new Animated.Value(0)).current;
-  const [swipeWidth, setSwipeWidth] = useState(DEFAULT_SWIPE_WIDTH);
   const [optimisticTrack, setOptimisticTrack] = useState<UnifiedTrack | null>(null);
   const optimisticTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const prevTrackRef = useRef<UnifiedTrack | null>(null);
@@ -279,7 +278,6 @@ export function MiniPlayer({
     const width = event.nativeEvent.layout.width;
     if (width > 20 && Math.abs(width - swipeWidthRef.current) > 1) {
       swipeWidthRef.current = width;
-      setSwipeWidth(width);
     }
   };
 
@@ -715,25 +713,9 @@ export function MiniPlayer({
                       { transform: [{ translateX: swipeX }] },
                     ]}
                   >
-                    {prevTrack
-                      ? renderCapsuleTextSlide(prevTrack, {
-                          position: 'absolute',
-                          left: -swipeWidth,
-                          width: swipeWidth,
-                          top: 0,
-                          bottom: 0,
-                        })
-                      : null}
+                    {prevTrack ? renderCapsuleTextSlide(prevTrack, styles.prevSlide) : null}
                     {renderCapsuleTextSlide(displayTrack, undefined, true)}
-                    {nextTrack
-                      ? renderCapsuleTextSlide(nextTrack, {
-                          position: 'absolute',
-                          left: swipeWidth,
-                          width: swipeWidth,
-                          top: 0,
-                          bottom: 0,
-                        })
-                      : null}
+                    {nextTrack ? renderCapsuleTextSlide(nextTrack, styles.nextSlide) : null}
                   </Animated.View>
                 </View>
               </Pressable>
@@ -816,23 +798,11 @@ export function MiniPlayer({
                     ]}
                   >
                     {prevTrack && Platform.OS !== 'web'
-                      ? renderCardTextSlide(prevTrack, {
-                          position: 'absolute',
-                          left: -swipeWidth,
-                          width: swipeWidth,
-                          top: 0,
-                          bottom: 0,
-                        })
+                      ? renderCardTextSlide(prevTrack, styles.prevSlide)
                       : null}
                     {renderCardTextSlide(displayTrack, undefined, true)}
                     {nextTrack && Platform.OS !== 'web'
-                      ? renderCardTextSlide(nextTrack, {
-                          position: 'absolute',
-                          left: swipeWidth,
-                          width: swipeWidth,
-                          top: 0,
-                          bottom: 0,
-                        })
+                      ? renderCardTextSlide(nextTrack, styles.nextSlide)
                       : null}
                   </Animated.View>
                 </View>
@@ -1019,6 +989,20 @@ const styles = StyleSheet.create({
     flex: 1,
     position: 'relative',
     justifyContent: 'center',
+  },
+  prevSlide: {
+    position: 'absolute',
+    left: '-100%',
+    width: '100%',
+    top: 0,
+    bottom: 0,
+  },
+  nextSlide: {
+    position: 'absolute',
+    left: '100%',
+    width: '100%',
+    top: 0,
+    bottom: 0,
   },
   cardTextSlide: {
     flex: 1,

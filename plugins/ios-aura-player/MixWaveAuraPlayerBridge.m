@@ -85,7 +85,7 @@ void MWRestoreMutatedView(UIView * _Nullable view) {
   if (flags & MWMutatedPropFlagsCornerRadius) {
     view.layer.cornerRadius = 0.0;
     if (@available(iOS 13.0, *)) {
-      view.layer.cornerCurve = kCACornerCurveContinuous;
+      view.layer.cornerCurve = kCACornerCurveCircular;
     }
   }
   if (flags & MWMutatedPropFlagsClipsBounds) {

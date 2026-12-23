@@ -238,8 +238,16 @@ const MINIMAL_PBXPROJ = `// !$*UTF8*$!
     expect(auraSrc).toContain('surface.window != nil');
     expect(auraSrc).toContain('scheduleCoalescedLayoutSync');
     expect(auraSrc).toContain('nativeBlurContainer.layer.cornerCurve = .circular');
+    expect(auraSrc).toContain('circularRoundedRectPath');
+    expect(auraSrc).toContain('CGPath(roundedRect:');
+    expect(auraSrc).not.toContain('UIBezierPath(roundedRect:');
+    expect(auraSrc).toContain('classicBlurFraction');
+    expect(auraSrc).toContain('UIViewPropertyAnimator');
+    expect(auraSrc).toContain('didBecomeActiveNotification');
     expect(miniPlayerSrc).toContain('vinylRotator');
     expect(miniPlayerSrc).toContain('auraHostedSurfaceIOS');
+    expect(miniPlayerSrc).toContain("left: '-100%'");
+    expect(miniPlayerSrc).toContain("left: '100%'");
     expect(auraHostSrc).toContain('iosAnchoredOnTabRef');
     expect(playerContentSrc).toContain("Platform.OS === 'android'");
   });
