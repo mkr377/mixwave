@@ -210,5 +210,16 @@ const MINIMAL_PBXPROJ = `// !$*UTF8*$!
       expect(braces, `${fileName} brace balance`).toBe(0);
       expect(parens, `${fileName} paren balance`).toBe(0);
     }
+
+    const headerSrc = fs.readFileSync(path.join(NATIVE_DIR, 'MixWaveAuraViewLookup.h'), 'utf8');
+    const auraSrc = fs.readFileSync(path.join(NATIVE_DIR, 'MixWaveAuraPlayerAnimator.swift'), 'utf8');
+    const classicSrc = fs.readFileSync(path.join(NATIVE_DIR, 'MixWaveClassicPullAnimator.swift'), 'utf8');
+    expect(headerSrc).toContain('MWReactIsTouchHandlerGesture');
+    expect(bridgeSrc).toContain('MWReactIsTouchHandlerGesture');
+    expect(auraSrc).toContain('hypot(translation.x, translation.y)');
+    expect(classicSrc).toContain('hypot(translation.x, translation.y)');
+    expect(auraSrc).toContain('MWReactIsTouchHandlerGesture');
+    expect(classicSrc).toContain('MWReactIsTouchHandlerGesture');
+    expect(auraSrc).toContain('surfaceMaskObservation');
   });
 });

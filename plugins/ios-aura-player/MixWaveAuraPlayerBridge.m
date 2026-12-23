@@ -42,8 +42,8 @@ NSAttributedString * _Nullable MWReactAttributedTextForView(UIView *view) {
   return nil;
 }
 
-UIScrollView * _Nullable MWReactInnerScrollViewForView(UIView *view) {
-  if (!view) return nil;
+static UIScrollView * _Nullable MWFindScrollViewRecursive(UIView *view, int depth) {
+  if (!view || depth < 0) return nil;
   if ([view isKindOfClass:[UIScrollView class]]) {
     return (UIScrollView *)view;
   }
@@ -54,12 +54,23 @@ UIScrollView * _Nullable MWReactInnerScrollViewForView(UIView *view) {
       return (UIScrollView *)result;
     }
   }
+  if (depth == 0) return nil;
   for (UIView *subview in view.subviews) {
-    if ([subview isKindOfClass:[UIScrollView class]]) {
-      return (UIScrollView *)subview;
-    }
+    UIScrollView *hit = MWFindScrollViewRecursive(subview, depth - 1);
+    if (hit) return hit;
   }
   return nil;
+}
+
+UIScrollView * _Nullable MWReactInnerScrollViewForView(UIView *view) {
+  return MWFindScrollViewRecursive(view, 3);
+}
+
+BOOL MWReactIsTouchHandlerGesture(UIGestureRecognizer * _Nullable gesture) {
+  if (!gesture) return NO;
+  NSString *className = NSStringFromClass([gesture class]);
+  return [className containsString:@"TouchHandler"] ||
+         [className containsString:@"PointerHandler"];
 }
 
 @interface RCT_EXTERN_MODULE(MixWaveAuraPlayer, RCTEventEmitter)

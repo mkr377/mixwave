@@ -1,5 +1,12 @@
-import React, { type ReactNode } from 'react';
-import { Platform, StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
+import React, { useCallback, useRef, useState, type ReactNode } from 'react';
+import {
+  Platform,
+  StyleSheet,
+  View,
+  type LayoutChangeEvent,
+  type StyleProp,
+  type ViewStyle,
+} from 'react-native';
 import { BlurView } from 'expo-blur';
 import { useTheme } from '../theme';
 import { radii } from '../theme/tokens';
@@ -40,6 +47,24 @@ export function GlassSurface({
   const isIOS = Platform.OS === 'ios';
   const isAndroid = Platform.OS === 'android';
   const useAndroidBlur = isAndroid && blurOnAndroid;
+
+  // On iOS Fabric, expo-blur's BlurEffectView sets its UIVisualEffect inside `draw(_:)`.
+  // When `setIntensity` arrives before the view gets a non-zero frame, `setNeedsDisplay()`
+  // is dropped and `effect` stays `nil` (translucent without blur). Nudging intensity by 1
+  // once after the first non-zero layout forces a real redraw.
+  const [iosBlurPrimed, setIosBlurPrimed] = useState(false);
+  const iosPrimedRef = useRef(false);
+  const handleIOSLayout = useCallback((e: LayoutChangeEvent) => {
+    if (iosPrimedRef.current) return;
+    const { width, height } = e.nativeEvent.layout;
+    if (width > 1 && height > 1) {
+      iosPrimedRef.current = true;
+      requestAnimationFrame(() => {
+        setIosBlurPrimed(true);
+      });
+    }
+  }, []);
+
   const resolvedBg = isIOS
     ? isDark
       ? 'rgba(28, 28, 30, 0.28)'
@@ -57,8 +82,11 @@ export function GlassSurface({
           ? 'rgba(28, 28, 30, 0.96)'
           : 'rgba(255, 255, 255, 0.96)'
         : colors.glassTint;
+  const iosTargetIntensity = Math.min(intensity, 42);
   const resolvedIntensity = isIOS
-    ? Math.min(intensity, 42)
+    ? iosBlurPrimed
+      ? iosTargetIntensity
+      : Math.max(1, iosTargetIntensity - 1)
     : useAndroidBlur
       ? blurActive
         ? Math.min(intensity, 45)
@@ -68,6 +96,7 @@ export function GlassSurface({
     <View
       nativeID={nativeID}
       collapsable={collapsable}
+      onLayout={isIOS ? handleIOSLayout : undefined}
       style={[
         styles.container,
         {

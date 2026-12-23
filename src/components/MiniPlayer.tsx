@@ -935,12 +935,26 @@ export function MiniPlayer({
           styles.floatingShadowWrap,
           {
             borderRadius: surfaceRadius,
-            boxShadow: hidden || auraHosted ? undefined : floatingShadow,
+            // On iOS, applying RN `boxShadow` on a parent of UIVisualEffectView can break
+            // backdrop blur; place the shadow on an independent sibling layer behind the card.
+            boxShadow: isAndroid && !hidden && !auraHosted ? floatingShadow : undefined,
             opacity: hidden ? 0 : 1,
           },
           style,
         ]}
       >
+        {isIOS && !hidden && !auraHosted ? (
+          <View
+            pointerEvents="none"
+            style={[
+              StyleSheet.absoluteFill,
+              {
+                borderRadius: surfaceRadius,
+                boxShadow: floatingShadow,
+              },
+            ]}
+          />
+        ) : null}
         {card}
       </View>
     );

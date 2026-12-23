@@ -56,17 +56,26 @@ const AuraSurfaceGlassLayer = React.memo(function AuraSurfaceGlassLayer({
   blurActive: boolean;
 }): React.ReactElement {
   const isIOS = Platform.OS === 'ios';
-  const tintBg = isIOS
+  if (isIOS) {
+    // On iOS, MixWaveAuraPlayerAnimator attaches a hardware UIVisualEffectView
+    // directly inside this container (outside surfaceMaskLayer) for crisp,
+    // unbroken 120Hz frosted glass.
+    return (
+      <View
+        nativeID="mixwave-aura-surface-blur"
+        collapsable={false}
+        pointerEvents="none"
+        style={styles.absoluteFill}
+      />
+    );
+  }
+  const tintBg = blurActive
     ? isDark
-      ? 'rgba(28, 28, 30, 0.28)'
-      : 'rgba(255, 255, 255, 0.30)'
-    : blurActive
-      ? isDark
-        ? 'rgba(28, 28, 30, 0.18)'
-        : 'rgba(255, 255, 255, 0.14)'
-      : isDark
-        ? 'rgba(32, 32, 36, 0.88)'
-        : 'rgba(246, 246, 248, 0.86)';
+      ? 'rgba(28, 28, 30, 0.18)'
+      : 'rgba(255, 255, 255, 0.14)'
+    : isDark
+      ? 'rgba(32, 32, 36, 0.88)'
+      : 'rgba(246, 246, 248, 0.86)';
   return (
     <View
       nativeID="mixwave-aura-surface-blur"
@@ -75,10 +84,10 @@ const AuraSurfaceGlassLayer = React.memo(function AuraSurfaceGlassLayer({
       style={[styles.absoluteFill, { backgroundColor: tintBg }]}
     >
       <BlurView
-        intensity={isIOS ? 42 : blurActive ? 45 : 0}
-        blurReductionFactor={isIOS ? undefined : 3.5}
+        intensity={blurActive ? 45 : 0}
+        blurReductionFactor={3.5}
         tint={isDark ? 'dark' : 'light'}
-        experimentalBlurMethod={isIOS ? undefined : 'dimezisBlurView'}
+        experimentalBlurMethod="dimezisBlurView"
         style={styles.absoluteFill}
         pointerEvents="none"
       />
@@ -365,8 +374,10 @@ export function AuraPlayerHost(): React.ReactElement | null {
   const [modalBlocked, setModalBlocked] = useState(false);
   const [measuredMiniHeight, setMeasuredMiniHeight] = useState<number | null>(null);
   const [measuredMiniMetaWidth, setMeasuredMiniMetaWidth] = useState<number | null>(null);
+  const [iosLayoutReadyTick, setIosLayoutReadyTick] = useState(0);
   const initializedRef = useRef(false);
   const pendingOpenAfterPrewarmRef = useRef(false);
+  const iosLayoutNotifiedRef = useRef(false);
 
   const hasTrack = Boolean(track);
   const isCapsule = miniPlayerStyle === 'capsule';
@@ -400,6 +411,7 @@ export function AuraPlayerHost(): React.ReactElement | null {
     if (!hasTrack) {
       setPrewarmed(false);
       pendingOpenAfterPrewarmRef.current = false;
+      iosLayoutNotifiedRef.current = false;
       return;
     }
     let raf1 = 0;
@@ -426,6 +438,12 @@ export function AuraPlayerHost(): React.ReactElement | null {
     return undefined;
   }, [prewarmed]);
 
+  const handleIOSPrewarmedLayout = useCallback(() => {
+    if (Platform.OS !== 'ios' || iosLayoutNotifiedRef.current) return;
+    iosLayoutNotifiedRef.current = true;
+    setIosLayoutReadyTick((n) => n + 1);
+  }, []);
+
   const isMobileNative = Platform.OS === 'android' || Platform.OS === 'ios';
 
   useLayoutEffect(() => {
@@ -446,6 +464,7 @@ export function AuraPlayerHost(): React.ReactElement | null {
     });
   }, [
     hasTrack,
+    iosLayoutReadyTick,
     isCapsule,
     isDark,
     isMobileNative,
@@ -537,12 +556,148 @@ export function AuraPlayerHost(): React.ReactElement | null {
     return null;
   }
 
+  const isIOS = Platform.OS === 'ios';
   const fullContentPointerEvents = runtimeState.open ? 'auto' : 'none';
   const miniLayerPointerEvents = runtimeState.open ? 'none' : 'box-none';
   // Keep Android blur primed while collapsed AND throughout interactive drag/spring
   // transitions so landing on the MiniPlayer never flashes opaque -> transparent -> blur.
   // Only pause real-time blur while settled full-screen (when the MiniPlayer is invisible).
   const miniBlurActive = !runtimeState.open || runtimeState.interactive;
+
+  if (isIOS) {
+    // On iOS Fabric, `RCTViewComponentView.invalidateLayer` resets `layer.opacity`
+    // and clears `layer.mask` on non-clipping views whenever props/layout change.
+    // We separate JS settled-visibility gates (outer wrappers) from zero-prop-churn
+    // native animation views (inner `mixwave-aura-*`), keep `mixwave-aura-surface-blur`
+    // outside `surfaceMaskLayer`, and render shadows via native CALayer even-odd masking.
+    const showFullGate = runtimeState.open || runtimeState.interactive;
+    const showMiniGate = !runtimeState.open || runtimeState.interactive;
+    const showSharedGate = runtimeState.interactive;
+
+    return (
+      <View
+        nativeID="mixwave-aura-host"
+        collapsable={false}
+        pointerEvents="box-none"
+        style={styles.hostRoot}
+      >
+        {prewarmed ? (
+          <View
+            nativeID="mixwave-aura-scrim-gate"
+            collapsable={false}
+            pointerEvents="none"
+            style={[styles.absoluteFill, { opacity: showFullGate ? 1 : 0 }]}
+          >
+            <View
+              nativeID="mixwave-aura-scrim"
+              collapsable={false}
+              pointerEvents="none"
+              style={styles.absoluteFill}
+            />
+          </View>
+        ) : null}
+
+        <View
+          nativeID="mixwave-aura-shadow"
+          collapsable={false}
+          pointerEvents="none"
+          style={styles.absoluteFill}
+        />
+
+        <AuraSurfaceGlassLayer isDark={isDark} blurActive={miniBlurActive} />
+
+        <View
+          nativeID="mixwave-aura-surface"
+          collapsable={false}
+          pointerEvents="box-none"
+          style={styles.iosSurfaceClip}
+        >
+          {prewarmed ? (
+            <View
+              nativeID="mixwave-aura-full-bg-gate"
+              collapsable={false}
+              pointerEvents="none"
+              style={[styles.absoluteFill, { opacity: showFullGate ? 1 : 0 }]}
+            >
+              <AuraBackdropLayer
+                coverUrl={effectiveCoverUrl}
+                bgGrouped={colors.bgGrouped}
+                isDark={isDark}
+              />
+            </View>
+          ) : null}
+
+          {prewarmed ? (
+            <View
+              nativeID="mixwave-aura-full-content-gate"
+              collapsable={false}
+              pointerEvents={fullContentPointerEvents}
+              style={[styles.absoluteFill, { opacity: showFullGate ? 1 : 0 }]}
+              onLayout={handleIOSPrewarmedLayout}
+            >
+              <View
+                nativeID="mixwave-aura-full-content"
+                collapsable={false}
+                style={styles.absoluteFill}
+              >
+                <PlayerScreenContent
+                  embeddedAura
+                  auraOpen={runtimeState.open}
+                  onAuraClose={handleClose}
+                  onAuraModalBlockedChange={setModalBlocked}
+                />
+              </View>
+            </View>
+          ) : null}
+
+          <View
+            nativeID="mixwave-aura-mini-layer-gate"
+            collapsable={false}
+            pointerEvents={miniLayerPointerEvents}
+            style={[styles.absoluteFill, { opacity: showMiniGate ? 1 : 0 }]}
+          >
+            <View
+              nativeID="mixwave-aura-mini-layer"
+              collapsable={false}
+              pointerEvents="box-none"
+              style={miniLayerStaticStyle}
+            >
+              <MiniPlayer
+                auraHosted
+                blurActive={miniBlurActive}
+                hidden={false}
+                onOpenPlayer={handleOpen}
+                onSurfaceHeightChange={setMeasuredMiniHeight}
+                onMetaWidthChange={handleMiniMetaWidthChange}
+              />
+            </View>
+          </View>
+
+          {prewarmed ? (
+            <View
+              nativeID="mixwave-aura-shared-layer-gate"
+              collapsable={false}
+              pointerEvents="none"
+              style={[styles.absoluteFill, { opacity: showSharedGate ? 1 : 0 }]}
+              onLayout={handleIOSPrewarmedLayout}
+            >
+              <AuraSharedFlightLayer
+                track={track}
+                coverUrl={effectiveCoverUrl}
+                fallbackCoverUris={fallbackCoverUris}
+                coverSize={coverSize}
+                maxMetaWidth={maxMetaWidth}
+                miniMetaWidth={resolvedMiniMetaWidth}
+                isCapsule={isCapsule}
+                isPlaying={isPlaying}
+                isLoading={isLoading}
+              />
+            </View>
+          ) : null}
+        </View>
+      </View>
+    );
+  }
 
   return (
     <View
@@ -556,7 +711,7 @@ export function AuraPlayerHost(): React.ReactElement | null {
           nativeID="mixwave-aura-scrim"
           collapsable={false}
           pointerEvents="none"
-          style={Platform.OS === 'ios' ? styles.absoluteFill : styles.scrim}
+          style={styles.scrim}
         />
       ) : null}
 
@@ -641,6 +796,10 @@ const styles = StyleSheet.create({
   },
   absoluteFill: {
     ...StyleSheet.absoluteFillObject,
+  },
+  iosSurfaceClip: {
+    ...StyleSheet.absoluteFillObject,
+    overflow: 'hidden',
   },
   scrim: {
     ...StyleSheet.absoluteFillObject,

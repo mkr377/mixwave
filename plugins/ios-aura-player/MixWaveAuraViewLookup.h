@@ -13,4 +13,9 @@ FOUNDATION_EXPORT NSAttributedString * _Nullable MWReactAttributedTextForView(UI
 /// Safely unwraps the underlying `UIScrollView` inside a Fabric `RCTScrollViewComponentView`.
 FOUNDATION_EXPORT UIScrollView * _Nullable MWReactInnerScrollViewForView(UIView *view);
 
+/// Returns YES when `gesture` is React Native's internal touch/pointer handler
+/// (e.g. `RCTSurfaceTouchHandler` / `RCTTouchHandler` / `RCTSurfacePointerHandler`)
+/// so native pull gestures can recognize simultaneously without stalling on initial touch.
+FOUNDATION_EXPORT BOOL MWReactIsTouchHandlerGesture(UIGestureRecognizer * _Nullable gesture);
+
 NS_ASSUME_NONNULL_END

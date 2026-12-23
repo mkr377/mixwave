@@ -22,13 +22,18 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
   private enum ID {
     static let host = "mixwave-aura-host"
     static let scrim = "mixwave-aura-scrim"
+    static let scrimGate = "mixwave-aura-scrim-gate"
     static let shadow = "mixwave-aura-shadow"
     static let surface = "mixwave-aura-surface"
     static let surfaceBlur = "mixwave-aura-surface-blur"
     static let fullBg = "mixwave-aura-full-bg"
+    static let fullBgGate = "mixwave-aura-full-bg-gate"
     static let fullContent = "mixwave-aura-full-content"
+    static let fullContentGate = "mixwave-aura-full-content-gate"
     static let fullChrome = "mixwave-aura-full-chrome"
     static let miniLayer = "mixwave-aura-mini-layer"
+    static let miniLayerGate = "mixwave-aura-mini-layer-gate"
+    static let sharedLayerGate = "mixwave-aura-shared-layer-gate"
     static let miniSurface = "mixwave-aura-mini-surface"
     static let miniCover = "mixwave-aura-mini-cover"
     static let miniCoverVisual = "mixwave-aura-mini-cover-visual"
@@ -120,7 +125,7 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
   private var offsetAnimStartTime: CFTimeInterval = 0
   private let offsetAnimDuration: CFTimeInterval = 0.21
 
-  // Surface mask & highlight border layers
+  // Surface mask, highlight border, native even-odd shadow & native UIVisualEffectView glass
   private let surfaceMaskLayer = CAShapeLayer()
   private let surfaceBorderLayer: CAShapeLayer = {
     let layer = CAShapeLayer()
@@ -128,6 +133,31 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
     layer.zPosition = 9999
     return layer
   }()
+  private let nativeShadowHostLayer = CALayer()
+  private let nativeShadowAmbientLayer = CALayer()
+  private let nativeShadowKeyLayer = CALayer()
+  private let nativeShadowEvenOddMask: CAShapeLayer = {
+    let layer = CAShapeLayer()
+    layer.fillRule = .evenOdd
+    return layer
+  }()
+  private let nativeBlurContainer: UIView = {
+    let view = UIView()
+    view.isUserInteractionEnabled = false
+    view.clipsToBounds = true
+    return view
+  }()
+  private let nativeBlurEffectView: UIVisualEffectView = {
+    let view = UIVisualEffectView(effect: nil)
+    view.isUserInteractionEnabled = false
+    return view
+  }()
+  private let nativeBlurTintView: UIView = {
+    let view = UIView()
+    view.isUserInteractionEnabled = false
+    return view
+  }()
+  private var lastNativeBlurDark: Bool?
   private var textMaskLayers: [String: CAShapeLayer] = [:]
 
   // Gesture & layout observers
@@ -136,6 +166,11 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
   private weak var observedMiniSurface: UIView?
   private var miniBoundsObservation: NSKeyValueObservation?
   private var miniCenterObservation: NSKeyValueObservation?
+  private weak var observedSurfaceLayer: CALayer?
+  private var surfaceMaskObservation: NSKeyValueObservation?
+  private var expectedSurfaceMaskActive: Bool = false
+  private var isUpdatingSurfaceMask: Bool = false
+  private var deferredSyncScheduled: Bool = false
 
   private var dragMode: DragMode = .none
   private var dragStartE: CGFloat = 0.0
@@ -167,6 +202,11 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
 
   private override init() {
     super.init()
+    nativeShadowHostLayer.mask = nativeShadowEvenOddMask
+    nativeShadowHostLayer.addSublayer(nativeShadowKeyLayer)
+    nativeShadowHostLayer.addSublayer(nativeShadowAmbientLayer)
+    nativeBlurContainer.addSubview(nativeBlurEffectView)
+    nativeBlurContainer.addSubview(nativeBlurTintView)
   }
 
   func configure(
@@ -203,7 +243,13 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
         self.stopSpring()
         self.stopOffsetAnimation()
         self.detachMiniSurfaceObservers()
+        self.detachSurfaceMaskObserver()
         self.detachPanGesture()
+        self.expectedSurfaceMaskActive = false
+        self.surfaceBorderLayer.removeFromSuperlayer()
+        self.nativeShadowHostLayer.removeFromSuperlayer()
+        self.nativeBlurContainer.removeFromSuperview()
+        self.lastNativeBlurDark = nil
         self.dragMode = .none
         self.expansion = 0.0
         self.springTarget = 0.0
@@ -223,6 +269,9 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
         self.anchorsCaptured = false
         self.viewCache.removeAll()
         self.detachMiniSurfaceObservers()
+        self.detachSurfaceMaskObserver()
+      } else {
+        self.pruneStaleViewCache()
       }
 
       guard let surface = self.findView(ID.surface), surface.bounds.width > 0, surface.bounds.height > 0 else {
@@ -230,31 +279,32 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
         return
       }
 
-      self.retryCount = 0
       self.attachPanGestureIfNeeded()
       self.attachMiniSurfaceObserversIfNeeded()
+      self.attachSurfaceMaskObserverIfNeeded(surface: surface)
       self.syncMiniLayerOffset(
         targetPt: miniOffsetYPt,
         immediate: immediateOffset || !self.hasAppliedMiniOffsetOnce
       )
       if self.springDisplayLink == nil && self.dragMode == .none {
+        // Snap any stale intermediate state to its nearest settled endpoint so anchors are never stuck hidden.
+        self.expansion = self.expansion >= 0.5 ? 1.0 : 0.0
+        self.springTarget = self.expansion
+        self.springVelocity = 0.0
         if self.expansion <= 0.001 {
           self.anchorsCaptured = false
         }
         self.applyMorphFrame(rawE: self.expansion, isSettled: true)
       }
 
-      if styleChanged || enabledChanged {
-        DispatchQueue.main.async { [weak self] in
-          guard let self = self, self.enabled, self.hasTrack else { return }
-          self.viewCache.removeAll()
-          self.anchorsCaptured = false
-          self.attachPanGestureIfNeeded()
-          self.attachMiniSurfaceObserversIfNeeded()
-          if self.springDisplayLink == nil && self.dragMode == .none {
-            self.applyMorphFrame(rawE: self.expansion, isSettled: true)
-          }
-        }
+      // Always run a deferred pass on the next runloop turn so views mounted by Fabric
+      // right after JS useLayoutEffect (e.g. prewarmed fullBg/fullContent/sharedLayer) are caught immediately.
+      self.scheduleDeferredPostMountSync(forceResetCache: styleChanged || enabledChanged)
+
+      if !self.areCorePrewarmedViewsReady() {
+        self.scheduleRetrySync()
+      } else {
+        self.retryCount = 0
       }
 
       if let pending = self.pendingOpenRequest {
@@ -278,6 +328,11 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
 
   private func setExpandedInternal(_ expanded: Bool, animated: Bool) {
     dragMode = .none
+    if expanded && animated && !isReadyForAnimatedExpand() {
+      pendingOpenRequest = true
+      scheduleRetrySync()
+      return
+    }
     captureAnchors()
     let target: CGFloat = expanded ? 1.0 : 0.0
     if !animated {
@@ -291,6 +346,50 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
     }
     notifyJsState(open: expanded, interactive: true)
     startSpring(target: target, stiffness: Self.openStiffness, initialVelocity: 0.0)
+  }
+
+  private func areCorePrewarmedViewsReady() -> Bool {
+    return findView(ID.miniSurface) != nil &&
+      findView(ID.fullBg) != nil &&
+      findView(ID.fullContent) != nil &&
+      findView(ID.sharedLayer) != nil
+  }
+
+  private func isReadyForAnimatedExpand() -> Bool {
+    guard let fullContent = findView(ID.fullContent), fullContent.bounds.width > 2.0,
+          let sharedLayer = findView(ID.sharedLayer), sharedLayer.bounds.width > 2.0,
+          let sharedCover = findView(ID.sharedCover), sharedCover.bounds.width > 2.0 else {
+      return false
+    }
+    return true
+  }
+
+  private func scheduleDeferredPostMountSync(forceResetCache: Bool) {
+    guard !deferredSyncScheduled else { return }
+    deferredSyncScheduled = true
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self else { return }
+      self.deferredSyncScheduled = false
+      guard self.enabled, self.hasTrack else { return }
+      if forceResetCache {
+        self.viewCache.removeAll()
+      } else {
+        self.pruneStaleViewCache()
+      }
+      self.anchorsCaptured = false
+      if let surface = self.findView(ID.surface), surface.bounds.width > 0 {
+        self.attachPanGestureIfNeeded()
+        self.attachMiniSurfaceObserversIfNeeded()
+        self.attachSurfaceMaskObserverIfNeeded(surface: surface)
+        if self.springDisplayLink == nil && self.dragMode == .none {
+          self.expansion = self.expansion >= 0.5 ? 1.0 : 0.0
+          self.applyMorphFrame(rawE: self.expansion, isSettled: true)
+        }
+      }
+      if !self.areCorePrewarmedViewsReady() {
+        self.scheduleRetrySync()
+      }
+    }
   }
 
   // MARK: - Gesture Handling
@@ -334,12 +433,13 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
     let locationInWindow = pan.location(in: host.window)
     let velocity = pan.velocity(in: host)
     let translation = pan.translation(in: host)
-    let dx = abs(translation.x) > 0.5 ? translation.x : velocity.x
-    let dy = abs(translation.y) > 0.5 ? translation.y : velocity.y
+    let useTranslation = hypot(translation.x, translation.y) >= 1.5
+    let dx = useTranslation ? translation.x : velocity.x
+    let dy = useTranslation ? translation.y : velocity.y
 
     if expansion > 0.5 {
       // Expanded: pull down to collapse
-      guard dy > 0, dy > abs(dx) * 1.25 else { return false }
+      guard dy > 0, dy > abs(dx) * 1.1 else { return false }
 
       if let progressBar = findView(ID.progressBar),
          isPointInWindow(locationInWindow, inside: progressBar, pad: 16.0) {
@@ -371,7 +471,7 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
       return true
     } else {
       // Collapsed: pull up from miniSurface (excluding play hit area and horizontal swipe)
-      guard dy < 0, -dy > abs(dx) * 1.15 else { return false }
+      guard dy < 0, -dy > abs(dx) * 1.1 else { return false }
       guard let miniSurface = findView(ID.miniSurface),
             isPointInWindow(locationInWindow, inside: miniSurface, pad: 8.0) else {
         return false
@@ -392,19 +492,38 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
     guard gestureRecognizer === panGesture, enabled, hasTrack, !modalBlocked else {
       return false
     }
-    guard expansion > 0.5 else {
+    // Always allow simultaneous recognition with RN's root touch handler so pan isn't blocked on touch-down.
+    if MWReactIsTouchHandlerGesture(otherGestureRecognizer) {
+      return true
+    }
+    guard expansion > 0.5,
+          let pan = gestureRecognizer as? UIPanGestureRecognizer,
+          let host = gestureHostView else {
       // While collapsed, do NOT run simultaneously with MiniPlayer horizontal swipe.
       return false
+    }
+    let locationInWindow = pan.location(in: host.window)
+    let inHeader: Bool
+    if let header = findView(ID.header),
+       isPointInWindow(locationInWindow, inside: header, pad: 12.0) {
+      inHeader = true
+    } else {
+      inHeader = false
     }
     if let outerWrap = findView(ID.outerScroll),
        let outerScroll = MWReactInnerScrollViewForView(outerWrap),
        otherGestureRecognizer === outerScroll.panGestureRecognizer {
-      return gestureStartedInHeader || scrollOffsetY(outerScroll) <= 4.0
+      return inHeader || scrollOffsetY(outerScroll) <= 4.0
     }
     if let lyricsWrap = findView(ID.lyricsScroll),
        let lyricsScroll = MWReactInnerScrollViewForView(lyricsWrap),
        otherGestureRecognizer === lyricsScroll.panGestureRecognizer {
-      return gestureStartedInHeader || scrollOffsetY(lyricsScroll) <= 4.0
+      return inHeader || scrollOffsetY(lyricsScroll) <= 4.0
+    }
+    if let scrollView = otherGestureRecognizer.view as? UIScrollView,
+       otherGestureRecognizer === scrollView.panGestureRecognizer,
+       scrollView.isDescendant(of: host) {
+      return inHeader || scrollOffsetY(scrollView) <= 4.0
     }
     return false
   }
@@ -421,11 +540,12 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
       dragAnchorY = locationY
       dragMode = expansion > 0.5 ? .collapse : .expand
 
-      // Cancel any simultaneously active ScrollView bounce so pull-down is 100% locked to the finger.
+      // Cancel any simultaneously active ScrollView bounce and RN touch handler so pull is 100% locked to finger.
       if dragMode == .collapse {
         cancelScrollBounceIfTop(findView(ID.outerScroll))
         cancelScrollBounceIfTop(findView(ID.lyricsScroll))
       }
+      cancelAncestorTouchHandlers(from: host)
 
       notifyJsState(open: true, interactive: true)
       applyMorphFrame(rawE: expansion, isSettled: false)
@@ -481,6 +601,19 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
       if sv.contentOffset.y < topOffset {
         sv.setContentOffset(CGPoint(x: sv.contentOffset.x, y: topOffset), animated: false)
       }
+    }
+  }
+
+  private func cancelAncestorTouchHandlers(from view: UIView?) {
+    var cursor = view
+    while let current = cursor {
+      if let recognizers = current.gestureRecognizers {
+        for gr in recognizers where MWReactIsTouchHandlerGesture(gr) {
+          gr.isEnabled = false
+          gr.isEnabled = true
+        }
+      }
+      cursor = current.superview
     }
   }
 
@@ -553,7 +686,6 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
 
   private func syncMiniLayerOffset(targetPt: CGFloat, immediate: Bool) {
     guard let miniLayer = findView(ID.miniLayer) else { return }
-    let shadowView = findView(ID.shadow)
     if hasAppliedMiniOffsetOnce && abs(lastAppliedMiniOffsetPt - targetPt) < 0.25 {
       return
     }
@@ -566,9 +698,6 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
     if immediate || expansion > 0.05 {
       currentMiniOffsetPt = targetPt
       miniLayer.transform = CGAffineTransform(translationX: 0, y: targetPt)
-      if let shadowView = shadowView, expansion <= 0.05 {
-        shadowView.transform = CGAffineTransform(translationX: 0, y: targetPt)
-      }
       if expansion <= 0.05 && springDisplayLink == nil && dragMode == .none {
         anchorsCaptured = false
         applyMorphFrame(rawE: expansion, isSettled: true)
@@ -602,7 +731,6 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
 
     findView(ID.miniLayer)?.transform = CGAffineTransform(translationX: 0, y: curPt)
     if expansion <= 0.001 && springDisplayLink == nil && dragMode == .none {
-      findView(ID.shadow)?.transform = CGAffineTransform(translationX: 0, y: curPt)
       anchorsCaptured = false
       applyMorphFrame(rawE: 0.0, isSettled: true)
     }
@@ -649,6 +777,33 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
     miniCenterObservation?.invalidate()
     miniCenterObservation = nil
     observedMiniSurface = nil
+  }
+
+  private func attachSurfaceMaskObserverIfNeeded(surface: UIView) {
+    let layer = surface.layer
+    if observedSurfaceLayer === layer && surfaceMaskObservation != nil { return }
+    detachSurfaceMaskObserver()
+    observedSurfaceLayer = layer
+    surfaceMaskObservation = layer.observe(\.mask, options: [.new]) { [weak self, weak layer] _, _ in
+      guard let self = self, let layer = layer else { return }
+      guard self.enabled, self.hasTrack, self.expectedSurfaceMaskActive, !self.isUpdatingSurfaceMask else {
+        return
+      }
+      if layer.mask !== self.surfaceMaskLayer {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        self.isUpdatingSurfaceMask = true
+        layer.mask = self.surfaceMaskLayer
+        self.isUpdatingSurfaceMask = false
+        CATransaction.commit()
+      }
+    }
+  }
+
+  private func detachSurfaceMaskObserver() {
+    surfaceMaskObservation?.invalidate()
+    surfaceMaskObservation = nil
+    observedSurfaceLayer = nil
   }
 
   // MARK: - Anchor Measurement
@@ -806,15 +961,21 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
 
     attachPanGestureIfNeeded()
     attachMiniSurfaceObserversIfNeeded()
+    attachSurfaceMaskObserverIfNeeded(surface: surface)
 
     let scrim = findView(ID.scrim)
+    let scrimGate = findView(ID.scrimGate)
     let shadowView = findView(ID.shadow)
     let surfaceBlur = findView(ID.surfaceBlur)
     let fullBg = findView(ID.fullBg)
+    let fullBgGate = findView(ID.fullBgGate)
     let fullContent = findView(ID.fullContent)
+    let fullContentGate = findView(ID.fullContentGate)
     let fullChrome = findView(ID.fullChrome)
     let miniLayer = findView(ID.miniLayer)
+    let miniLayerGate = findView(ID.miniLayerGate)
     let sharedLayer = findView(ID.sharedLayer)
+    let sharedLayerGate = findView(ID.sharedLayerGate)
     let sharedCover = findView(ID.sharedCover)
     let sharedCoverClip = findView(ID.sharedCoverClip)
     let sharedTitle = findView(ID.sharedTitle)
@@ -840,6 +1001,14 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
     CATransaction.begin()
     CATransaction.setDisableActions(true)
 
+    // Keep JS settled-visibility gate wrappers aligned synchronously on frame 0 so
+    // transitions start with zero 1-frame blank gap while JS catches up.
+    scrimGate?.alpha = settledCollapsed ? 0.0 : 1.0
+    fullBgGate?.alpha = settledCollapsed ? 0.0 : 1.0
+    fullContentGate?.alpha = settledCollapsed ? 0.0 : 1.0
+    miniLayerGate?.alpha = settledExpanded ? 0.0 : 1.0
+    sharedLayerGate?.alpha = morphing ? 1.0 : 0.0
+
     // 1. Background scrim (drives backgroundColor alpha directly so initial transparent mount never flashes)
     if let scrim = scrim {
       if settledCollapsed {
@@ -852,13 +1021,18 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
       }
     }
 
-    // 2. Single unified outer boundary (CAShapeLayer mask + 1px highlight border)
+    // 2. Single unified outer boundary (CAShapeLayer mask + 1px highlight border + pixel-matched native shadow & blur)
     if surfaceBorderLayer.superlayer !== surface.layer {
       surface.layer.addSublayer(surfaceBorderLayer)
     }
 
+    let activeBoundaryRect: CGRect?
+    let activeBoundaryRadius: CGFloat
+    let activeShadowAlpha: CGFloat
+
     if settledCollapsed {
       if miniSurfaceRect.width > 2.0 && miniSurfaceRect.height > 2.0 {
+        expectedSurfaceMaskActive = true
         applySurfaceBoundary(
           surface: surface,
           rect: miniSurfaceRect,
@@ -866,9 +1040,18 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
           borderAlpha: 1.0,
           scale: scale
         )
+        activeBoundaryRect = miniSurfaceRect
+        activeBoundaryRadius = miniRadiusPt
+        activeShadowAlpha = 1.0
       } else {
+        expectedSurfaceMaskActive = false
+        isUpdatingSurfaceMask = true
         surface.layer.mask = nil
+        isUpdatingSurfaceMask = false
         surfaceBorderLayer.isHidden = true
+        activeBoundaryRect = nil
+        activeBoundaryRadius = miniRadiusPt
+        activeShadowAlpha = 0.0
         DispatchQueue.main.async { [weak self] in
           guard let self = self, self.enabled, self.hasTrack,
                 self.expansion <= 0.001, self.springDisplayLink == nil, self.dragMode == .none else { return }
@@ -876,18 +1059,15 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
           self.applyMorphFrame(rawE: 0.0, isSettled: true)
         }
       }
-      if let shadowView = shadowView {
-        shadowView.isHidden = false
-        shadowView.transform = CGAffineTransform(translationX: 0, y: currentMiniOffsetPt)
-        shadowView.alpha = 1.0
-      }
     } else if settledExpanded {
+      expectedSurfaceMaskActive = false
+      isUpdatingSurfaceMask = true
       surface.layer.mask = nil
+      isUpdatingSurfaceMask = false
       surfaceBorderLayer.isHidden = true
-      if let shadowView = shadowView {
-        shadowView.isHidden = true
-        shadowView.alpha = 0.0
-      }
+      activeBoundaryRect = nil
+      activeBoundaryRadius = screenCornerPt
+      activeShadowAlpha = 0.0
     } else {
       let curLeft = lerp(miniSurfaceRect.minX, screenRect.minX, e)
       let curTop = lerp(miniSurfaceRect.minY, screenRect.minY, e)
@@ -901,6 +1081,7 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
       )
       let curRadius = lerp(miniRadiusPt, screenCornerPt, e)
       let borderFade = clamp(1.0 - e, min: 0.0, max: 1.0)
+      expectedSurfaceMaskActive = true
       applySurfaceBoundary(
         surface: surface,
         rect: curRect,
@@ -908,27 +1089,33 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
         borderAlpha: borderFade,
         scale: scale
       )
-
-      if let shadowView = shadowView {
-        let shadowAlpha = 1.0 - smoothstep(0.0, 0.36, e)
-        if shadowAlpha <= 0.005 {
-          shadowView.isHidden = true
-          shadowView.alpha = 0.0
-        } else {
-          shadowView.isHidden = false
-          shadowView.transform = CGAffineTransform(translationX: 0, y: currentMiniOffsetPt)
-          shadowView.alpha = shadowAlpha
-        }
-      }
+      activeBoundaryRect = curRect
+      activeBoundaryRadius = curRadius
+      activeShadowAlpha = 1.0 - smoothstep(0.0, 0.36, e)
     }
 
-    // 3. Unified surface frosted glass + full-screen blurred artwork backdrop
+    if let shadowView = shadowView {
+      applyNativeShadow(
+        shadowView: shadowView,
+        surface: surface,
+        rect: activeBoundaryRect,
+        radius: activeBoundaryRadius,
+        alpha: activeShadowAlpha
+      )
+    }
+
+    // 3. Native UIVisualEffectView frosted glass (positioned outside surfaceMaskLayer so iOS blur never breaks)
+    //    + full-screen blurred artwork backdrop
     let showSurfaceBlur =
-      (settledCollapsed && miniSurfaceRect.width > 2.0) ||
-      (morphing && e <= Self.miniBlurPrewarmStart)
+      activeBoundaryRect != nil &&
+      (settledCollapsed || (morphing && e <= Self.miniBlurPrewarmStart))
     if let surfaceBlur = surfaceBlur {
-      surfaceBlur.isHidden = !showSurfaceBlur
-      surfaceBlur.alpha = showSurfaceBlur ? 1.0 : 0.0
+      applyNativeBlur(
+        surfaceBlur: surfaceBlur,
+        surface: surface,
+        rect: showSurfaceBlur ? activeBoundaryRect : nil,
+        radius: activeBoundaryRadius
+      )
     }
     let fullBgAlpha: CGFloat
     if settledCollapsed {
@@ -990,11 +1177,19 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
       sharedLayer.isHidden = false
       sharedLayer.alpha = 1.0
 
+      // Use `isHidden = true` in addition to `alpha = 0` so Fabric `invalidateLayer`
+      // (which resets `layer.opacity = 1.0` on layout/prop updates) can never flash hidden anchors.
+      fullCoverAnchor?.isHidden = true
       fullCoverAnchor?.alpha = 0.0
+      fullMetaAnchor?.isHidden = true
       fullMetaAnchor?.alpha = 0.0
+      fullPlayAnchor?.isHidden = true
       fullPlayAnchor?.alpha = 0.0
+      miniCoverAnchor?.isHidden = true
       miniCoverAnchor?.alpha = 0.0
+      miniMetaAnchor?.isHidden = true
       miniMetaAnchor?.alpha = 0.0
+      miniPlayAnchor?.isHidden = true
       miniPlayAnchor?.alpha = 0.0
 
       // Keep all flying text strictly below sharedCover so artwork always occludes overlapping text.
@@ -1005,53 +1200,58 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
       sharedMiniArtist?.layer.zPosition = 0
 
       // 6a. Shared Cover (outer shadow + inner continuous/circular corner clip)
-      if let sharedCover = sharedCover, sharedCover.bounds.width > 0, sharedCover.bounds.height > 0 {
-        let curX = lerp(miniCoverRect.minX, fullCoverRect.minX, e)
-        let curY = lerp(miniCoverRect.minY, fullCoverRect.minY, e)
-        let curW = lerp(miniCoverRect.width, fullCoverRect.width, e)
-        let curH = lerp(miniCoverRect.height, fullCoverRect.height, e)
-        let scaleX = max(0.05, curW / sharedCover.bounds.width)
-        let scaleY = max(0.05, curH / sharedCover.bounds.height)
+      if let sharedCover = sharedCover {
+        if sharedCover.bounds.width > 0, sharedCover.bounds.height > 0 {
+          sharedCover.isHidden = false
+          let curX = lerp(miniCoverRect.minX, fullCoverRect.minX, e)
+          let curY = lerp(miniCoverRect.minY, fullCoverRect.minY, e)
+          let curW = lerp(miniCoverRect.width, fullCoverRect.width, e)
+          let curH = lerp(miniCoverRect.height, fullCoverRect.height, e)
+          let scaleX = max(0.05, curW / sharedCover.bounds.width)
+          let scaleY = max(0.05, curH / sharedCover.bounds.height)
 
-        placeTopLeft(view: sharedCover, x: curX, y: curY, scaleX: scaleX, scaleY: scaleY)
-        sharedCover.alpha = 1.0
-        sharedCover.layer.zPosition = 20
+          placeTopLeft(view: sharedCover, x: curX, y: curY, scaleX: scaleX, scaleY: scaleY)
+          sharedCover.alpha = 1.0
+          sharedCover.layer.zPosition = 20
 
-        let cornerPx: CGFloat
-        let useCircle: Bool
-        if isCapsule {
-          let fullHalfMin = max(1.0, min(fullCoverRect.width, fullCoverRect.height) * 0.5)
-          let fullFraction = clamp(fullCoverRadiusPt / fullHalfMin, min: 0.0, max: 1.0)
-          let rectBlend = smoothstep(0.14, 0.90, e)
-          let curFraction = lerp(1.0, fullFraction, rectBlend)
-          useCircle = curFraction >= 0.992
-          cornerPx = min(sharedCover.bounds.width, sharedCover.bounds.height) * 0.5 * curFraction
+          let cornerPx: CGFloat
+          let useCircle: Bool
+          if isCapsule {
+            let fullHalfMin = max(1.0, min(fullCoverRect.width, fullCoverRect.height) * 0.5)
+            let fullFraction = clamp(fullCoverRadiusPt / fullHalfMin, min: 0.0, max: 1.0)
+            let rectBlend = smoothstep(0.14, 0.90, e)
+            let curFraction = lerp(1.0, fullFraction, rectBlend)
+            useCircle = curFraction >= 0.992
+            cornerPx = min(sharedCover.bounds.width, sharedCover.bounds.height) * 0.5 * curFraction
+          } else {
+            useCircle = false
+            let visualRadius = lerp(miniCoverRadiusPt, fullCoverRadiusPt, e)
+            cornerPx = visualRadius / min(scaleX, scaleY)
+          }
+
+          let clipTarget = sharedCoverClip ?? sharedCover
+          clipTarget.layer.masksToBounds = true
+          clipTarget.layer.cornerRadius = cornerPx
+          if #available(iOS 13.0, *) {
+            clipTarget.layer.cornerCurve = useCircle ? .circular : .continuous
+          }
+
+          // Smooth artwork shadow transition matching PlayerScreenContent coverWrap on iOS
+          let shadowFactor = smoothstep(0.14, 0.86, e)
+          let targetShadowOpacity: Float = isDark ? 0.36 : 0.20
+          sharedCover.layer.masksToBounds = (sharedCoverClip == nil)
+          if sharedCoverClip != nil {
+            sharedCover.layer.shadowColor = UIColor.black.cgColor
+            sharedCover.layer.shadowOffset = CGSize(width: 0, height: 12)
+            sharedCover.layer.shadowRadius = 18
+            sharedCover.layer.shadowOpacity = targetShadowOpacity * Float(shadowFactor)
+            sharedCover.layer.shadowPath = UIBezierPath(
+              roundedRect: sharedCover.bounds,
+              cornerRadius: cornerPx
+            ).cgPath
+          }
         } else {
-          useCircle = false
-          let visualRadius = lerp(miniCoverRadiusPt, fullCoverRadiusPt, e)
-          cornerPx = visualRadius / min(scaleX, scaleY)
-        }
-
-        let clipTarget = sharedCoverClip ?? sharedCover
-        clipTarget.layer.masksToBounds = true
-        clipTarget.layer.cornerRadius = cornerPx
-        if #available(iOS 13.0, *) {
-          clipTarget.layer.cornerCurve = useCircle ? .circular : .continuous
-        }
-
-        // Smooth artwork shadow transition matching PlayerScreenContent coverWrap on iOS
-        let shadowFactor = smoothstep(0.14, 0.86, e)
-        let targetShadowOpacity: Float = isDark ? 0.36 : 0.20
-        sharedCover.layer.masksToBounds = (sharedCoverClip == nil)
-        if sharedCoverClip != nil {
-          sharedCover.layer.shadowColor = UIColor.black.cgColor
-          sharedCover.layer.shadowOffset = CGSize(width: 0, height: 12)
-          sharedCover.layer.shadowRadius = 18
-          sharedCover.layer.shadowOpacity = targetShadowOpacity * Float(shadowFactor)
-          sharedCover.layer.shadowPath = UIBezierPath(
-            roundedRect: sharedCover.bounds,
-            cornerRadius: cornerPx
-          ).cgPath
+          sharedCover.isHidden = true
         }
       }
 
@@ -1071,99 +1271,122 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
       let sharedTitleInkOffset = getFirstTextLineLeft(in: sharedTitle)
       var scaledTitleWAtMini: CGFloat = 0.0
 
-      if let sharedTitle = sharedTitle, sharedTitle.bounds.width > 0, sharedTitle.bounds.height > 0 {
-        let baseW = sharedTitle.bounds.width
-        let baseH = sharedTitle.bounds.height
-        scaledTitleWAtMini = max(0.0, baseW - sharedTitleInkOffset * 2.0) * titleMiniScale
-        let curScale = lerp(titleMiniScale, 1.0, e)
-        let scaledH = baseH * curScale
-        let sharedTitleTx = curTitleX - sharedTitleInkOffset * curScale
-        placeTopLeft(
-          view: sharedTitle,
-          x: sharedTitleTx,
-          y: curTitleCenterY - scaledH * 0.5,
-          scaleX: curScale,
-          scaleY: curScale
-        )
-        let hasMiniTitle = (isCapsule && sharedMiniCapsule != nil) || (!isCapsule && sharedMiniTitle != nil)
-        sharedTitle.alpha = hasMiniTitle ? titleFullAlpha : 1.0
-        applyTextRightClip(
-          view: sharedTitle,
-          key: ID.sharedTitle,
-          clipRightLocal: (textRightLimit - sharedTitleTx) / curScale
-        )
+      if let sharedTitle = sharedTitle {
+        if sharedTitle.bounds.width > 0, sharedTitle.bounds.height > 0 {
+          let baseW = sharedTitle.bounds.width
+          let baseH = sharedTitle.bounds.height
+          scaledTitleWAtMini = max(0.0, baseW - sharedTitleInkOffset * 2.0) * titleMiniScale
+          let curScale = lerp(titleMiniScale, 1.0, e)
+          let scaledH = baseH * curScale
+          let sharedTitleTx = curTitleX - sharedTitleInkOffset * curScale
+          placeTopLeft(
+            view: sharedTitle,
+            x: sharedTitleTx,
+            y: curTitleCenterY - scaledH * 0.5,
+            scaleX: curScale,
+            scaleY: curScale
+          )
+          let hasMiniTitle = (isCapsule && sharedMiniCapsule != nil) || (!isCapsule && sharedMiniTitle != nil)
+          let nextAlpha = hasMiniTitle ? titleFullAlpha : 1.0
+          sharedTitle.isHidden = nextAlpha <= 0.005
+          sharedTitle.alpha = nextAlpha
+          applyTextRightClip(
+            view: sharedTitle,
+            key: ID.sharedTitle,
+            clipRightLocal: (textRightLimit - sharedTitleTx) / curScale
+          )
+        } else {
+          sharedTitle.isHidden = true
+        }
       }
 
       let fullArtistInkLeft = fullArtistRect.minX + fullArtistInkOffsetPt
       let sharedArtistInkOffset = getFirstTextLineLeft(in: sharedArtist)
 
       if isCapsule {
+        sharedMiniTitle?.isHidden = true
         sharedMiniTitle?.alpha = 0.0
+        sharedMiniArtist?.isHidden = true
         sharedMiniArtist?.alpha = 0.0
 
-        if let sharedMiniCapsule = sharedMiniCapsule,
-           sharedMiniCapsule.bounds.width > 0, sharedMiniCapsule.bounds.height > 0 {
-          let curScale = lerp(1.0, titleFullScaleFromMini, e)
-          let scaledH = sharedMiniCapsule.bounds.height * curScale
-          placeTopLeft(
-            view: sharedMiniCapsule,
-            x: curTitleX,
-            y: curTitleCenterY - scaledH * 0.5,
-            scaleX: curScale,
-            scaleY: curScale
-          )
-          sharedMiniCapsule.alpha = titleMiniAlpha
-          applyTextRightClip(
-            view: sharedMiniCapsule,
-            key: ID.sharedMiniCapsule,
-            clipRightLocal: (textRightLimit - curTitleX) / curScale
-          )
+        if let sharedMiniCapsule = sharedMiniCapsule {
+          if sharedMiniCapsule.bounds.width > 0, sharedMiniCapsule.bounds.height > 0 {
+            let curScale = lerp(1.0, titleFullScaleFromMini, e)
+            let scaledH = sharedMiniCapsule.bounds.height * curScale
+            placeTopLeft(
+              view: sharedMiniCapsule,
+              x: curTitleX,
+              y: curTitleCenterY - scaledH * 0.5,
+              scaleX: curScale,
+              scaleY: curScale
+            )
+            sharedMiniCapsule.isHidden = titleMiniAlpha <= 0.005
+            sharedMiniCapsule.alpha = titleMiniAlpha
+            applyTextRightClip(
+              view: sharedMiniCapsule,
+              key: ID.sharedMiniCapsule,
+              clipRightLocal: (textRightLimit - curTitleX) / curScale
+            )
+          } else {
+            sharedMiniCapsule.isHidden = true
+          }
         }
 
-        if let sharedArtist = sharedArtist, sharedArtist.bounds.width > 0, sharedArtist.bounds.height > 0 {
-          let artistMiniScale: CGFloat = 13.0 / 15.0
-          let curScale = lerp(artistMiniScale, 1.0, e)
-          let scaledH = sharedArtist.bounds.height * curScale
-          let inlineStartX = miniMetaRect.minX + scaledTitleWAtMini + 8.0
-          let fitsInline = inlineStartX + 24.0 < miniMetaRect.maxX
-          let targetX = fitsInline ? inlineStartX : miniMetaRect.minX
-          let curX = lerp(targetX, fullArtistInkLeft, e)
-          let sharedArtistTx = curX - sharedArtistInkOffset * curScale
-          let curCenterY = lerp(miniMetaRect.midY, fullArtistRect.midY, e)
-          placeTopLeft(
-            view: sharedArtist,
-            x: sharedArtistTx,
-            y: curCenterY - scaledH * 0.5,
-            scaleX: curScale,
-            scaleY: curScale
-          )
-          sharedArtist.alpha = smoothstep(0.36, 0.82, e)
-          applyTextRightClip(
-            view: sharedArtist,
-            key: ID.sharedArtist,
-            clipRightLocal: (textRightLimit - sharedArtistTx) / curScale
-          )
+        if let sharedArtist = sharedArtist {
+          if sharedArtist.bounds.width > 0, sharedArtist.bounds.height > 0 {
+            let artistMiniScale: CGFloat = 13.0 / 15.0
+            let curScale = lerp(artistMiniScale, 1.0, e)
+            let scaledH = sharedArtist.bounds.height * curScale
+            let inlineStartX = miniMetaRect.minX + scaledTitleWAtMini + 8.0
+            let fitsInline = inlineStartX + 24.0 < miniMetaRect.maxX
+            let targetX = fitsInline ? inlineStartX : miniMetaRect.minX
+            let curX = lerp(targetX, fullArtistInkLeft, e)
+            let sharedArtistTx = curX - sharedArtistInkOffset * curScale
+            let curCenterY = lerp(miniMetaRect.midY, fullArtistRect.midY, e)
+            placeTopLeft(
+              view: sharedArtist,
+              x: sharedArtistTx,
+              y: curCenterY - scaledH * 0.5,
+              scaleX: curScale,
+              scaleY: curScale
+            )
+            let nextAlpha = smoothstep(0.36, 0.82, e)
+            sharedArtist.isHidden = nextAlpha <= 0.005
+            sharedArtist.alpha = nextAlpha
+            applyTextRightClip(
+              view: sharedArtist,
+              key: ID.sharedArtist,
+              clipRightLocal: (textRightLimit - sharedArtistTx) / curScale
+            )
+          } else {
+            sharedArtist.isHidden = true
+          }
         }
       } else {
+        sharedMiniCapsule?.isHidden = true
         sharedMiniCapsule?.alpha = 0.0
 
-        if let sharedMiniTitle = sharedMiniTitle,
-           sharedMiniTitle.bounds.width > 0, sharedMiniTitle.bounds.height > 0 {
-          let curScale = lerp(1.0, titleFullScaleFromMini, e)
-          let scaledH = sharedMiniTitle.bounds.height * curScale
-          placeTopLeft(
-            view: sharedMiniTitle,
-            x: curTitleX,
-            y: curTitleCenterY - scaledH * 0.5,
-            scaleX: curScale,
-            scaleY: curScale
-          )
-          sharedMiniTitle.alpha = titleMiniAlpha
-          applyTextRightClip(
-            view: sharedMiniTitle,
-            key: ID.sharedMiniTitle,
-            clipRightLocal: (textRightLimit - curTitleX) / curScale
-          )
+        if let sharedMiniTitle = sharedMiniTitle {
+          if sharedMiniTitle.bounds.width > 0, sharedMiniTitle.bounds.height > 0 {
+            let curScale = lerp(1.0, titleFullScaleFromMini, e)
+            let scaledH = sharedMiniTitle.bounds.height * curScale
+            placeTopLeft(
+              view: sharedMiniTitle,
+              x: curTitleX,
+              y: curTitleCenterY - scaledH * 0.5,
+              scaleX: curScale,
+              scaleY: curScale
+            )
+            sharedMiniTitle.isHidden = titleMiniAlpha <= 0.005
+            sharedMiniTitle.alpha = titleMiniAlpha
+            applyTextRightClip(
+              view: sharedMiniTitle,
+              key: ID.sharedMiniTitle,
+              clipRightLocal: (textRightLimit - curTitleX) / curScale
+            )
+          } else {
+            sharedMiniTitle.isHidden = true
+          }
         }
 
         let artistMiniScale: CGFloat = 12.0 / 15.0
@@ -1171,59 +1394,74 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
         let curArtistX = lerp(miniArtistRect.minX, fullArtistInkLeft, e)
         let curArtistCenterY = lerp(miniArtistRect.midY, fullArtistRect.midY, e)
 
-        if let sharedArtist = sharedArtist, sharedArtist.bounds.width > 0, sharedArtist.bounds.height > 0 {
-          let curScale = lerp(artistMiniScale, 1.0, e)
-          let scaledH = sharedArtist.bounds.height * curScale
-          let sharedArtistTx = curArtistX - sharedArtistInkOffset * curScale
-          placeTopLeft(
-            view: sharedArtist,
-            x: sharedArtistTx,
-            y: curArtistCenterY - scaledH * 0.5,
-            scaleX: curScale,
-            scaleY: curScale
-          )
-          sharedArtist.alpha = sharedMiniArtist != nil ? titleFullAlpha : 1.0
-          applyTextRightClip(
-            view: sharedArtist,
-            key: ID.sharedArtist,
-            clipRightLocal: (textRightLimit - sharedArtistTx) / curScale
-          )
+        if let sharedArtist = sharedArtist {
+          if sharedArtist.bounds.width > 0, sharedArtist.bounds.height > 0 {
+            let curScale = lerp(artistMiniScale, 1.0, e)
+            let scaledH = sharedArtist.bounds.height * curScale
+            let sharedArtistTx = curArtistX - sharedArtistInkOffset * curScale
+            placeTopLeft(
+              view: sharedArtist,
+              x: sharedArtistTx,
+              y: curArtistCenterY - scaledH * 0.5,
+              scaleX: curScale,
+              scaleY: curScale
+            )
+            let nextAlpha = sharedMiniArtist != nil ? titleFullAlpha : 1.0
+            sharedArtist.isHidden = nextAlpha <= 0.005
+            sharedArtist.alpha = nextAlpha
+            applyTextRightClip(
+              view: sharedArtist,
+              key: ID.sharedArtist,
+              clipRightLocal: (textRightLimit - sharedArtistTx) / curScale
+            )
+          } else {
+            sharedArtist.isHidden = true
+          }
         }
 
-        if let sharedMiniArtist = sharedMiniArtist,
-           sharedMiniArtist.bounds.width > 0, sharedMiniArtist.bounds.height > 0 {
-          let curScale = lerp(1.0, artistFullScaleFromMini, e)
-          let scaledH = sharedMiniArtist.bounds.height * curScale
-          placeTopLeft(
-            view: sharedMiniArtist,
-            x: curArtistX,
-            y: curArtistCenterY - scaledH * 0.5,
-            scaleX: curScale,
-            scaleY: curScale
-          )
-          sharedMiniArtist.alpha = titleMiniAlpha
-          applyTextRightClip(
-            view: sharedMiniArtist,
-            key: ID.sharedMiniArtist,
-            clipRightLocal: (textRightLimit - curArtistX) / curScale
-          )
+        if let sharedMiniArtist = sharedMiniArtist {
+          if sharedMiniArtist.bounds.width > 0, sharedMiniArtist.bounds.height > 0 {
+            let curScale = lerp(1.0, artistFullScaleFromMini, e)
+            let scaledH = sharedMiniArtist.bounds.height * curScale
+            placeTopLeft(
+              view: sharedMiniArtist,
+              x: curArtistX,
+              y: curArtistCenterY - scaledH * 0.5,
+              scaleX: curScale,
+              scaleY: curScale
+            )
+            sharedMiniArtist.isHidden = titleMiniAlpha <= 0.005
+            sharedMiniArtist.alpha = titleMiniAlpha
+            applyTextRightClip(
+              view: sharedMiniArtist,
+              key: ID.sharedMiniArtist,
+              clipRightLocal: (textRightLimit - curArtistX) / curScale
+            )
+          } else {
+            sharedMiniArtist.isHidden = true
+          }
         }
       }
 
       // 6c. Shared Play/Pause button
-      if let sharedPlay = sharedPlay, sharedPlay.bounds.width > 0, sharedPlay.bounds.height > 0 {
-        let curCenterX = lerp(miniPlayRect.midX, fullPlayRect.midX, e)
-        let curCenterY = lerp(miniPlayRect.midY, fullPlayRect.midY, e)
-        let miniPlayScale: CGFloat = isCapsule ? (24.0 / 34.0) : (26.0 / 34.0)
-        let curScale = lerp(miniPlayScale, 1.0, e)
-        placeCenter(view: sharedPlay, cx: curCenterX, cy: curCenterY, scaleX: curScale, scaleY: curScale)
-        sharedPlay.alpha = 1.0
-        sharedPlay.layer.zPosition = 30
+      if let sharedPlay = sharedPlay {
+        if sharedPlay.bounds.width > 0, sharedPlay.bounds.height > 0 {
+          sharedPlay.isHidden = false
+          let curCenterX = lerp(miniPlayRect.midX, fullPlayRect.midX, e)
+          let curCenterY = lerp(miniPlayRect.midY, fullPlayRect.midY, e)
+          let miniPlayScale: CGFloat = isCapsule ? (24.0 / 34.0) : (26.0 / 34.0)
+          let curScale = lerp(miniPlayScale, 1.0, e)
+          placeCenter(view: sharedPlay, cx: curCenterX, cy: curCenterY, scaleX: curScale, scaleY: curScale)
+          sharedPlay.alpha = 1.0
+          sharedPlay.layer.zPosition = 30
 
-        let circleFade = smoothstep(0.18, 0.72, e)
-        sharedPlayBg?.alpha = circleFade
-        sharedPlayIconFull?.alpha = circleFade
-        sharedPlayIconMini?.alpha = 1.0 - circleFade
+          let circleFade = smoothstep(0.18, 0.72, e)
+          sharedPlayBg?.alpha = circleFade
+          sharedPlayIconFull?.alpha = circleFade
+          sharedPlayIconMini?.alpha = 1.0 - circleFade
+        } else {
+          sharedPlay.isHidden = true
+        }
       }
     } else {
       // Settled (e == 0 or e == 1): hide flight layer and restore real interactive anchors
@@ -1235,11 +1473,17 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
         sharedCover.layer.shadowOpacity = 0.0
         sharedCover.layer.shadowPath = nil
       }
+      fullCoverAnchor?.isHidden = false
       fullCoverAnchor?.alpha = 1.0
+      fullMetaAnchor?.isHidden = false
       fullMetaAnchor?.alpha = 1.0
+      fullPlayAnchor?.isHidden = false
       fullPlayAnchor?.alpha = 1.0
+      miniCoverAnchor?.isHidden = false
       miniCoverAnchor?.alpha = 1.0
+      miniMetaAnchor?.isHidden = false
       miniMetaAnchor?.alpha = 1.0
+      miniPlayAnchor?.isHidden = false
       miniPlayAnchor?.alpha = 1.0
     }
 
@@ -1258,7 +1502,9 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
     surfaceMaskLayer.frame = surface.bounds
     surfaceMaskLayer.path = maskPath
     if surface.layer.mask !== surfaceMaskLayer {
+      isUpdatingSurfaceMask = true
       surface.layer.mask = surfaceMaskLayer
+      isUpdatingSurfaceMask = false
     }
 
     if borderAlpha <= 0.005 {
@@ -1279,6 +1525,98 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
       roundedRect: insetRect,
       cornerRadius: max(0.0, clampedRadius - strokeWidth * 0.5)
     ).cgPath
+  }
+
+  /// Renders a pixel-exact soft dual-layer shadow strictly outside the morphed pill/card rect
+  /// using an even-odd mask so nothing bleeds through translucent glass and no second outline appears.
+  private func applyNativeShadow(
+    shadowView: UIView,
+    surface: UIView,
+    rect: CGRect?,
+    radius: CGFloat,
+    alpha: CGFloat
+  ) {
+    guard let rect = rect, alpha > 0.005, rect.width > 2.0, rect.height > 2.0 else {
+      shadowView.isHidden = true
+      nativeShadowHostLayer.isHidden = true
+      return
+    }
+    shadowView.isHidden = false
+    shadowView.alpha = 1.0
+    shadowView.transform = .identity
+    if nativeShadowHostLayer.superlayer !== shadowView.layer {
+      shadowView.layer.addSublayer(nativeShadowHostLayer)
+    }
+    let rectInShadow = surface.convert(rect, to: shadowView)
+    let clampedRadius = min(radius, min(rectInShadow.width, rectInShadow.height) * 0.5)
+    let pillPath = UIBezierPath(roundedRect: rectInShadow, cornerRadius: clampedRadius)
+
+    let outerBounds = shadowView.bounds.insetBy(dx: -120.0, dy: -120.0)
+    let cutoutPath = UIBezierPath(rect: outerBounds)
+    cutoutPath.append(pillPath)
+
+    nativeShadowHostLayer.isHidden = false
+    nativeShadowHostLayer.frame = shadowView.bounds
+    nativeShadowHostLayer.opacity = Float(clamp(alpha, min: 0.0, max: 1.0))
+
+    nativeShadowEvenOddMask.frame = shadowView.bounds
+    nativeShadowEvenOddMask.path = cutoutPath.cgPath
+
+    let shadowColor = isDark
+      ? UIColor.black.cgColor
+      : UIColor(red: 15.0 / 255.0, green: 23.0 / 255.0, blue: 42.0 / 255.0, alpha: 1.0).cgColor
+
+    nativeShadowAmbientLayer.frame = shadowView.bounds
+    nativeShadowAmbientLayer.shadowColor = shadowColor
+    nativeShadowAmbientLayer.shadowOffset = CGSize(width: 0, height: 2)
+    nativeShadowAmbientLayer.shadowRadius = isDark ? 8.0 : 6.0
+    nativeShadowAmbientLayer.shadowOpacity = isDark ? 0.36 : 0.11
+    nativeShadowAmbientLayer.shadowPath = pillPath.cgPath
+
+    nativeShadowKeyLayer.frame = shadowView.bounds
+    nativeShadowKeyLayer.shadowColor = shadowColor
+    nativeShadowKeyLayer.shadowOffset = CGSize(width: 0, height: isDark ? 12.0 : 10.0)
+    nativeShadowKeyLayer.shadowRadius = isDark ? 24.0 : 22.0
+    nativeShadowKeyLayer.shadowOpacity = isDark ? 0.56 : 0.17
+    nativeShadowKeyLayer.shadowPath = pillPath.cgPath
+  }
+
+  /// Renders hardware-accelerated UIVisualEffectView frosted glass outside `surfaceMaskLayer`
+  /// so iOS backdrop blur stays active at 120Hz and never degrades to plain translucent tint.
+  private func applyNativeBlur(
+    surfaceBlur: UIView,
+    surface: UIView,
+    rect: CGRect?,
+    radius: CGFloat
+  ) {
+    guard let rect = rect, rect.width > 2.0, rect.height > 2.0 else {
+      surfaceBlur.isHidden = true
+      nativeBlurContainer.isHidden = true
+      return
+    }
+    surfaceBlur.isHidden = false
+    surfaceBlur.alpha = 1.0
+    if nativeBlurContainer.superview !== surfaceBlur {
+      surfaceBlur.addSubview(nativeBlurContainer)
+    }
+    if lastNativeBlurDark != isDark {
+      lastNativeBlurDark = isDark
+      let style: UIBlurEffect.Style = isDark ? .systemThinMaterialDark : .systemThinMaterialLight
+      nativeBlurEffectView.effect = UIBlurEffect(style: style)
+      nativeBlurTintView.backgroundColor = isDark
+        ? UIColor(red: 28.0 / 255.0, green: 28.0 / 255.0, blue: 30.0 / 255.0, alpha: 0.22)
+        : UIColor(white: 1.0, alpha: 0.28)
+    }
+    let rectInBlur = surface.convert(rect, to: surfaceBlur)
+    let clampedRadius = min(radius, min(rectInBlur.width, rectInBlur.height) * 0.5)
+    nativeBlurContainer.isHidden = false
+    nativeBlurContainer.frame = rectInBlur
+    nativeBlurContainer.layer.cornerRadius = clampedRadius
+    if #available(iOS 13.0, *) {
+      nativeBlurContainer.layer.cornerCurve = .continuous
+    }
+    nativeBlurEffectView.frame = nativeBlurContainer.bounds
+    nativeBlurTintView.frame = nativeBlurContainer.bounds
   }
 
   /// Places `view` (whose untransformed `center` is set by Yoga) so its transformed top-left lands at `(x, y)`
@@ -1398,26 +1736,49 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
     return rect.contains(pt)
   }
 
+  private func pruneStaleViewCache() {
+    viewCache = viewCache.filter { _, box in
+      guard let v = box.view else { return false }
+      return v.window != nil
+    }
+  }
+
   private func scheduleRetrySync() {
-    guard !retryScheduled, retryCount < 24 else { return }
+    guard !retryScheduled, retryCount < 120 else { return }
     retryScheduled = true
     retryCount += 1
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.016) { [weak self] in
       guard let self = self else { return }
       self.retryScheduled = false
       guard self.enabled, self.hasTrack else { return }
+      self.pruneStaleViewCache()
       if let surface = self.findView(ID.surface), surface.bounds.width > 0 {
-        self.retryCount = 0
         self.attachPanGestureIfNeeded()
         self.attachMiniSurfaceObserversIfNeeded()
-        self.syncMiniLayerOffset(targetPt: self.miniOffsetYPt, immediate: true)
-        self.applyMorphFrame(
-          rawE: self.expansion,
-          isSettled: self.springDisplayLink == nil && self.dragMode == .none
-        )
+        self.attachSurfaceMaskObserverIfNeeded(surface: surface)
+        self.syncMiniLayerOffset(targetPt: self.miniOffsetYPt, immediate: !self.hasAppliedMiniOffsetOnce)
+        if self.springDisplayLink == nil && self.dragMode == .none {
+          self.expansion = self.expansion >= 0.5 ? 1.0 : 0.0
+          self.anchorsCaptured = false
+          self.applyMorphFrame(rawE: self.expansion, isSettled: true)
+        }
         if let pending = self.pendingOpenRequest {
-          self.pendingOpenRequest = nil
-          self.setExpandedInternal(pending, animated: true)
+          if !pending || self.isReadyForAnimatedExpand() {
+            self.pendingOpenRequest = nil
+            self.retryCount = 0
+            self.setExpandedInternal(pending, animated: true)
+            return
+          } else if self.retryCount >= 14, self.findView(ID.fullContent) != nil {
+            self.pendingOpenRequest = nil
+            self.retryCount = 0
+            self.setExpandedInternal(true, animated: false)
+            return
+          }
+        }
+        if self.areCorePrewarmedViewsReady() && self.pendingOpenRequest == nil {
+          self.retryCount = 0
+        } else {
+          self.scheduleRetrySync()
         }
       } else {
         self.scheduleRetrySync()

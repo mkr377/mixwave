@@ -154,9 +154,10 @@ final class MixWaveClassicPullAnimator: NSObject, UIGestureRecognizerDelegate {
 
     let velocity = pan.velocity(in: root)
     let translation = pan.translation(in: root)
-    let dx = abs(translation.x) > 0.5 ? translation.x : velocity.x
-    let dy = abs(translation.y) > 0.5 ? translation.y : velocity.y
-    guard dy > 0, dy > abs(dx) * 1.25 else { return false }
+    let useTranslation = hypot(translation.x, translation.y) >= 1.5
+    let dx = useTranslation ? translation.x : velocity.x
+    let dy = useTranslation ? translation.y : velocity.y
+    guard dy > 0, dy > abs(dx) * 1.1 else { return false }
 
     let ptInWindow = pan.location(in: root.window)
     if let progressBar = findTopmostView(ID.progressBar),
@@ -197,15 +198,35 @@ final class MixWaveClassicPullAnimator: NSObject, UIGestureRecognizerDelegate {
     guard gestureRecognizer === panGesture, enabled, !modalBlocked, !dismissing, !dismissed else {
       return false
     }
+    if MWReactIsTouchHandlerGesture(otherGestureRecognizer) {
+      return true
+    }
+    guard let pan = gestureRecognizer as? UIPanGestureRecognizer,
+          let root = gestureRootView else {
+      return false
+    }
+    let ptInWindow = pan.location(in: root.window)
+    let inHeader: Bool
+    if let header = findTopmostView(ID.header),
+       isPointInWindow(ptInWindow, inside: header, pad: 12.0) {
+      inHeader = true
+    } else {
+      inHeader = false
+    }
     if let outerWrap = findTopmostView(ID.outerScroll),
        let outerScroll = MWReactInnerScrollViewForView(outerWrap),
        otherGestureRecognizer === outerScroll.panGestureRecognizer {
-      return gestureStartedInHeader || scrollOffsetY(outerScroll) <= 4.0
+      return inHeader || scrollOffsetY(outerScroll) <= 4.0
     }
     if let lyricsWrap = findTopmostView(ID.lyricsScroll),
        let lyricsScroll = MWReactInnerScrollViewForView(lyricsWrap),
        otherGestureRecognizer === lyricsScroll.panGestureRecognizer {
-      return gestureStartedInHeader || scrollOffsetY(lyricsScroll) <= 4.0
+      return inHeader || scrollOffsetY(lyricsScroll) <= 4.0
+    }
+    if let scrollView = otherGestureRecognizer.view as? UIScrollView,
+       otherGestureRecognizer === scrollView.panGestureRecognizer,
+       scrollView.isDescendant(of: root) {
+      return inHeader || scrollOffsetY(scrollView) <= 4.0
     }
     return false
   }
@@ -221,6 +242,7 @@ final class MixWaveClassicPullAnimator: NSObject, UIGestureRecognizerDelegate {
       dragAnchorY = locationY - currentOffsetPt
       cancelScrollBounceIfTop(findTopmostView(ID.outerScroll))
       cancelScrollBounceIfTop(findTopmostView(ID.lyricsScroll))
+      cancelAncestorTouchHandlers(from: root)
       applyOffset(currentOffsetPt, forceTopCorner: true)
 
     case .changed:
@@ -259,6 +281,19 @@ final class MixWaveClassicPullAnimator: NSObject, UIGestureRecognizerDelegate {
       if sv.contentOffset.y < topOffset {
         sv.setContentOffset(CGPoint(x: sv.contentOffset.x, y: topOffset), animated: false)
       }
+    }
+  }
+
+  private func cancelAncestorTouchHandlers(from view: UIView?) {
+    var cursor = view
+    while let current = cursor {
+      if let recognizers = current.gestureRecognizers {
+        for gr in recognizers where MWReactIsTouchHandlerGesture(gr) {
+          gr.isEnabled = false
+          gr.isEnabled = true
+        }
+      }
+      cursor = current.superview
     }
   }
 
