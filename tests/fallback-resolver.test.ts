@@ -646,7 +646,7 @@ describe('AudioPlayerEngine integration', () => {
     const tracks = ['A', 'B', 'C'].map((title) =>
       makeTrack({
         canonicalKey: `${title}|Artist`,
-        meta: { title, artists: ['Artist'], durationMs: 1000 },
+        meta: { title, artists: ['Artist'], durationMs: 20_000 },
         primaryBinding: {
           providerId: 'netease',
           sourceTrackId: title,
@@ -673,7 +673,12 @@ describe('AudioPlayerEngine integration', () => {
     expect(engine.getState().currentTrack?.meta.title).toBe('A');
     await engine.next();
     expect(engine.getState().currentTrack?.meta.title).toBe('B');
+    await engine.seek(12_000);
     await engine.previous();
+    expect(engine.getState().currentTrack?.meta.title).toBe('B');
+    expect(engine.getState().positionMs).toBe(0);
+    await engine.seek(12_000);
+    await engine.previous({ forcePreviousTrack: true });
     expect(engine.getState().currentTrack?.meta.title).toBe('A');
 
     engine.setRepeatMode('one');
@@ -689,8 +694,13 @@ describe('AudioPlayerEngine integration', () => {
 
     engine.setRepeatMode('all');
     engine.toggleShuffle();
+    const plannedNextIndex = engine.getState().nextIndex;
+    expect(typeof plannedNextIndex).toBe('number');
+    expect(plannedNextIndex).not.toBe(engine.getState().currentIndex);
     await engine.next({ auto: true });
     expect(engine.getState().shuffle).toBe(true);
+    expect(engine.getState().currentIndex).toBe(plannedNextIndex);
     expect(engine.getState().currentTrack?.meta.title).not.toBe('C');
+    expect(engine.getState().nextIndex).not.toBe(engine.getState().currentIndex);
   });
 });

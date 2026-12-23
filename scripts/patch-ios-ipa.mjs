@@ -273,6 +273,80 @@ function resolveHermescBinary() {
   return path.join(binDir, 'linux64-bin', 'hermesc');
 }
 
+function readAppVersionConfig() {
+  const appJsonPath = path.join(ROOT, 'app.json');
+  const parsed = JSON.parse(fs.readFileSync(appJsonPath, 'utf8'));
+  const shortVersion = String(parsed?.expo?.version || '1.0.0').trim();
+  const buildNumber = String(parsed?.expo?.ios?.buildNumber || '1').trim();
+  return { shortVersion, buildNumber };
+}
+
+function resolvePythonBinary() {
+  for (const bin of process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python']) {
+    try {
+      execFileSync(bin, ['--version'], { stdio: 'ignore' });
+      return bin;
+    } catch {
+      // Try next candidate.
+    }
+  }
+  return null;
+}
+
+function patchInfoPlistVersion(rawBuf, shortVersion, buildNumber, pythonBin) {
+  const isBinary = rawBuf.subarray(0, 8).toString('latin1') === 'bplist00';
+  if (!isBinary) {
+    let xml = rawBuf.toString('utf8');
+    xml = xml.replace(
+      /(<key>CFBundleShortVersionString<\/key>\s*<string>)[^<]*(<\/string>)/,
+      `$1${shortVersion}$2`,
+    );
+    xml = xml.replace(
+      /(<key>CFBundleVersion<\/key>\s*<string>)[^<]*(<\/string>)/,
+      `$1${buildNumber}$2`,
+    );
+    return Buffer.from(xml, 'utf8');
+  }
+  if (!pythonBin) {
+    throw new Error('Python 3 is required to patch binary Info.plist version fields');
+  }
+  const pyCode = [
+    'import plistlib, sys',
+    'data = plistlib.loads(sys.stdin.buffer.read())',
+    'data["CFBundleShortVersionString"] = sys.argv[1]',
+    'data["CFBundleVersion"] = sys.argv[2]',
+    'sys.stdout.buffer.write(plistlib.dumps(data, fmt=plistlib.FMT_BINARY))',
+  ].join('; ');
+  return execFileSync(pythonBin, ['-c', pyCode, shortVersion, buildNumber], {
+    input: rawBuf,
+    maxBuffer: 4 * 1024 * 1024,
+  });
+}
+
+function patchExConstantsAppConfig(rawBuf, shortVersion, buildNumber) {
+  const parsed = JSON.parse(rawBuf.toString('utf8'));
+  parsed.version = shortVersion;
+  if (parsed.ios && typeof parsed.ios === 'object') {
+    parsed.ios.buildNumber = buildNumber;
+  }
+  return Buffer.from(JSON.stringify(parsed), 'utf8');
+}
+
+function readInfoPlistVersion(rawBuf, pythonBin) {
+  if (!pythonBin) return null;
+  const pyCode = [
+    'import json, plistlib, sys',
+    'data = plistlib.loads(sys.stdin.buffer.read())',
+    'print(json.dumps({"v": data.get("CFBundleShortVersionString"), "b": data.get("CFBundleVersion")}))',
+  ].join('; ');
+  const out = execFileSync(pythonBin, ['-c', pyCode], {
+    input: rawBuf,
+    encoding: 'utf8',
+    maxBuffer: 4 * 1024 * 1024,
+  }).trim();
+  return JSON.parse(out);
+}
+
 function parseArgs(argv) {
   let basePath = DEFAULT_BASE_IPA;
   let outPath = DEFAULT_OUT_IPA;
@@ -385,10 +459,34 @@ function main() {
     );
 
     const assetsPrefix = `${appPrefix}assets/`;
+    const mainInfoPlistPath = `${appPrefix}Info.plist`;
+    const exConstantsConfigPath = `${appPrefix}EXConstants.bundle/app.config`;
+    const appexInfoPlistRe = new RegExp(
+      `^${appPrefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}PlugIns/[^/]+\\.appex/Info\\.plist$`,
+    );
+    const { shortVersion, buildNumber } = readAppVersionConfig();
+    const pythonBin = resolvePythonBinary();
+
     const nextEntries = [];
+    let patchedPlists = 0;
+    let patchedExConfig = false;
     for (const entry of baseEntries) {
       if (entry.name === mainBundleEntry.name) continue;
       if (entry.name.startsWith(assetsPrefix)) continue;
+      if (entry.name === mainInfoPlistPath || appexInfoPlistRe.test(entry.name)) {
+        const rawPlist = readEntryRawBytes(entry);
+        const patchedPlist = patchInfoPlistVersion(rawPlist, shortVersion, buildNumber, pythonBin);
+        nextEntries.push(createNewEntry(entry.name, patchedPlist, false));
+        patchedPlists += 1;
+        continue;
+      }
+      if (entry.name === exConstantsConfigPath) {
+        const rawCfg = readEntryRawBytes(entry);
+        const patchedCfg = patchExConstantsAppConfig(rawCfg, shortVersion, buildNumber);
+        nextEntries.push(createNewEntry(entry.name, patchedCfg, false));
+        patchedExConfig = true;
+        continue;
+      }
       nextEntries.push(entry);
     }
 
@@ -412,13 +510,22 @@ function main() {
     const hasMainBin = verified.some((e) => e.name === `${appPrefix}MixWave`);
     const hasAppex = verified.some((e) => e.name.includes('MixWaveLiveActivity.appex/'));
     const hasBundle = verified.some((e) => e.name === mainBundleEntry.name);
+    const verifiedPlistEntry = verified.find((e) => e.name === mainInfoPlistPath);
+    const verifiedVer = verifiedPlistEntry
+      ? readInfoPlistVersion(readEntryRawBytes(verifiedPlistEntry), pythonBin)
+      : null;
     if (!hasMainBin || !hasBundle) {
       throw new Error('Output IPA verification failed: missing main binary or main.jsbundle');
+    }
+    if (verifiedVer && (verifiedVer.v !== shortVersion || verifiedVer.b !== buildNumber)) {
+      throw new Error(
+        `Output IPA version mismatch: got ${verifiedVer.v} (${verifiedVer.b}), expected ${shortVersion} (${buildNumber})`,
+      );
     }
 
     const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
     console.log(
-      `[ios:patch] Done in ${elapsedSec}s -> ${path.relative(ROOT, outPath)} (${(outBuf.length / 1024 / 1024).toFixed(2)} MB, entries=${verified.length}, appex=${hasAppex ? 'OK' : 'none'})`,
+      `[ios:patch] Done in ${elapsedSec}s -> ${path.relative(ROOT, outPath)} (${(outBuf.length / 1024 / 1024).toFixed(2)} MB, version=${shortVersion} (${buildNumber}), plists=${patchedPlists}, exConfig=${patchedExConfig ? 'OK' : 'none'}, entries=${verified.length}, appex=${hasAppex ? 'OK' : 'none'})`,
     );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

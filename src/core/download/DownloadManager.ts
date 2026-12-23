@@ -77,6 +77,27 @@ function extensionFor(url: string, quality: QualityLevel): string {
   return quality === 'flac' ? 'flac' : 'mp3';
 }
 
+const INDEX_FILENAME = 'downloads-index.json';
+const MANAGED_SUBDIRS = ['/audio/', '/covers/', '/lyrics/'] as const;
+
+interface PersistedDownloadIndex {
+  version: 1;
+  records: DownloadRecord[];
+}
+
+function rebaseManagedPath(uri: string | undefined, rootDir: string): string | undefined {
+  if (!uri) return undefined;
+  const normalizedRoot = rootDir.replace(/\/+$/, '');
+  if (uri.startsWith(`${normalizedRoot}/`)) return uri;
+  for (const marker of MANAGED_SUBDIRS) {
+    const idx = uri.lastIndexOf(marker);
+    if (idx >= 0) {
+      return `${normalizedRoot}${uri.slice(idx)}`;
+    }
+  }
+  return uri;
+}
+
 interface QueueTask {
   canonicalKey: string;
   track: UnifiedTrack;
@@ -108,6 +129,9 @@ export class DownloadManager {
   private readonly idleWaiters: Array<() => void> = [];
   private active = 0;
   private sequence = 0;
+  private hydrated = false;
+  private hydratePromise: Promise<DownloadRecord[]> | null = null;
+  private persistChain: Promise<void> = Promise.resolve();
 
   constructor(options: DownloadManagerOptions) {
     this.fileStore = options.fileStore;
@@ -136,6 +160,143 @@ export class DownloadManager {
     return () => {
       this.listeners.delete(listener);
     };
+  }
+
+  private indexPath(): string {
+    return `${this.rootDir}/${INDEX_FILENAME}`;
+  }
+
+  private persistCompletedRecords(): Promise<void> {
+    const completed = [...this.records.values()]
+      .filter((r) => r.status === 'completed' && Boolean(r.localUri))
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .map((r) => this.snapshot(r));
+    const payload: PersistedDownloadIndex = {
+      version: 1,
+      records: completed,
+    };
+    const serialized = JSON.stringify(payload);
+    const task = this.persistChain
+      .catch(() => undefined)
+      .then(async () => {
+        await this.fileStore.ensureDir(this.rootDir);
+        await this.fileStore.writeText(this.indexPath(), serialized);
+      })
+      .catch(() => {
+        // Non-fatal: keep in-memory state intact if storage is temporarily unavailable.
+      });
+    this.persistChain = task;
+    return task;
+  }
+
+  flushPersistence(): Promise<void> {
+    return this.persistChain;
+  }
+
+  /**
+   * Restores completed downloads persisted in `<rootDir>/downloads-index.json`,
+   * rebasing sandbox paths (e.g. after iOS/LiveContainer container UUID changes)
+   * and pruning entries whose backing audio file no longer exists on disk.
+   */
+  async hydrate(): Promise<DownloadRecord[]> {
+    if (this.hydrated) return this.listDownloads();
+    if (this.hydratePromise) return this.hydratePromise;
+
+    this.hydratePromise = (async () => {
+      let restoredAny = false;
+      let dirty = false;
+      try {
+        const raw = this.fileStore.readText
+          ? await this.fileStore.readText(this.indexPath())
+          : null;
+        if (raw) {
+          const parsed = JSON.parse(raw) as Partial<PersistedDownloadIndex> | DownloadRecord[];
+          const rawList = Array.isArray(parsed)
+            ? parsed
+            : Array.isArray(parsed?.records)
+              ? parsed.records
+              : [];
+
+          for (const item of rawList) {
+            if (
+              !item ||
+              typeof item !== 'object' ||
+              typeof item.canonicalKey !== 'string' ||
+              !item.canonicalKey ||
+              item.status !== 'completed' ||
+              typeof item.localUri !== 'string' ||
+              !item.localUri
+            ) {
+              dirty = true;
+              continue;
+            }
+            if (this.records.has(item.canonicalKey)) continue;
+
+            const rebasedLocalUri = rebaseManagedPath(item.localUri, this.rootDir);
+            if (!rebasedLocalUri) {
+              dirty = true;
+              continue;
+            }
+            const audioExists = await this.fileStore.exists(rebasedLocalUri).catch(() => false);
+            if (!audioExists) {
+              dirty = true;
+              continue;
+            }
+            if (rebasedLocalUri !== item.localUri) dirty = true;
+
+            let rebasedCoverUri = rebaseManagedPath(item.coverUri, this.rootDir);
+            if (rebasedCoverUri) {
+              const coverExists = await this.fileStore.exists(rebasedCoverUri).catch(() => false);
+              if (!coverExists) {
+                rebasedCoverUri = undefined;
+                dirty = true;
+              } else if (rebasedCoverUri !== item.coverUri) {
+                dirty = true;
+              }
+            }
+
+            let rebasedLrcUri = rebaseManagedPath(item.lrcUri, this.rootDir);
+            if (rebasedLrcUri) {
+              const lrcExists = await this.fileStore.exists(rebasedLrcUri).catch(() => false);
+              if (!lrcExists) {
+                rebasedLrcUri = undefined;
+                dirty = true;
+              } else if (rebasedLrcUri !== item.lrcUri) {
+                dirty = true;
+              }
+            }
+
+            const restored: DownloadRecord = {
+              ...item,
+              artists: Array.isArray(item.artists) ? [...item.artists] : [],
+              status: 'completed',
+              progress: 1,
+              localUri: rebasedLocalUri,
+              coverUri: rebasedCoverUri,
+              lrcUri: rebasedLrcUri,
+              error: undefined,
+            };
+            this.records.set(restored.canonicalKey, restored);
+            restoredAny = true;
+          }
+        }
+      } catch {
+        // Ignore malformed or missing index file on startup.
+      } finally {
+        this.hydrated = true;
+        this.hydratePromise = null;
+      }
+
+      if (restoredAny) {
+        this.emit();
+      }
+      if (dirty) {
+        await this.persistCompletedRecords();
+      }
+      return this.listDownloads();
+    })();
+
+    return this.hydratePromise;
   }
 
   private emit(): void {
@@ -363,6 +524,7 @@ export class DownloadManager {
               totalBytes: size ?? this.records.get(key)?.totalBytes,
               error: undefined,
             });
+            await this.persistCompletedRecords();
 
             // Persist optional LRC and cover assets in parallel with a short timeout
             // so slow lyric/cover hosts never hold up the download queue slot.
@@ -370,8 +532,10 @@ export class DownloadManager {
               this.saveSidecars(key, track, source, baseName, controller.signal),
               new Promise<void>((resolve) => setTimeout(resolve, 4000)),
             ]);
+            await this.persistCompletedRecords();
 
-            return updated ? this.snapshot(updated) : this.snapshot(this.records.get(key)!);
+            const latest = this.records.get(key) ?? updated;
+            return latest ? this.snapshot(latest) : this.snapshot(this.records.get(key)!);
           } catch (err) {
             lastError = err instanceof Error ? err.message : String(err);
             if (controller.signal.aborted) break;
@@ -416,6 +580,7 @@ export class DownloadManager {
           const lrcPath = `${lrcDir}/${baseName}.lrc`;
           await this.fileStore.writeText(lrcPath, lrcText);
           this.updateRecord(key, { lrcUri: lrcPath });
+          void this.persistCompletedRecords();
         }
       } catch {
         // Non-fatal.
@@ -432,6 +597,7 @@ export class DownloadManager {
           const coverPath = `${coverDir}/${baseName}.jpg`;
           await this.fileStore.download(coverUrl, coverPath, { signal });
           this.updateRecord(key, { coverUri: coverPath });
+          void this.persistCompletedRecords();
         }
       } catch {
         // Non-fatal.
@@ -442,13 +608,34 @@ export class DownloadManager {
   }
 
   async getPlayableLocalUri(canonicalKey: string): Promise<string | null> {
+    if (!this.hydrated) {
+      await this.hydrate();
+    }
     const record = this.records.get(canonicalKey);
     if (!record || record.status !== 'completed' || !record.localUri) return null;
     const exists = await this.fileStore.exists(record.localUri);
     return exists ? record.localUri : null;
   }
 
+  async getLocalLyrics(canonicalKey: string): Promise<string | null> {
+    if (!this.hydrated) {
+      await this.hydrate();
+    }
+    const record = this.records.get(canonicalKey);
+    if (!record || record.status !== 'completed' || !record.lrcUri) return null;
+    try {
+      return this.fileStore.readText
+        ? await this.fileStore.readText(record.lrcUri)
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
   async deleteDownload(canonicalKey: string): Promise<boolean> {
+    if (!this.hydrated) {
+      await this.hydrate();
+    }
     const record = this.records.get(canonicalKey);
     if (!record) return false;
     if (record.status === 'downloading') {
@@ -460,14 +647,25 @@ export class DownloadManager {
     this.records.delete(canonicalKey);
     this.tracks.delete(canonicalKey);
     this.emit();
+    await this.persistCompletedRecords();
     return true;
   }
 
   async clearCompleted(): Promise<number> {
-    const completed = [...this.records.values()].filter((r) => r.status === 'completed');
-    for (const record of completed) {
-      await this.deleteDownload(record.canonicalKey);
+    if (!this.hydrated) {
+      await this.hydrate();
     }
+    const completed = [...this.records.values()].filter((r) => r.status === 'completed');
+    if (completed.length === 0) return 0;
+    for (const record of completed) {
+      for (const path of [record.localUri, record.coverUri, record.lrcUri]) {
+        if (path) await this.fileStore.delete(path).catch(() => undefined);
+      }
+      this.records.delete(record.canonicalKey);
+      this.tracks.delete(record.canonicalKey);
+    }
+    this.emit();
+    await this.persistCompletedRecords();
     return completed.length;
   }
 
@@ -495,6 +693,9 @@ export class DownloadManager {
   }
 
   async getStorageUsage(): Promise<number> {
+    if (!this.hydrated) {
+      await this.hydrate();
+    }
     let total = 0;
     for (const record of this.records.values()) {
       if (record.status !== 'completed') continue;

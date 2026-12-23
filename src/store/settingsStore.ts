@@ -8,8 +8,14 @@ import {
 } from '../core/sources/factory';
 import type { QualityPreference } from '../core/download/DownloadManager';
 import { DEFAULT_REMOTE_PATH } from '../core/sync/SyncManager';
+import {
+  normalizePlayerDismissAnimation,
+  type PlayerDismissAnimation,
+} from '../core/player/playerPullMotion';
 
 export type ThemeMode = 'system' | 'light' | 'dark';
+export type MiniPlayerStyle = 'card' | 'capsule';
+export type { PlayerDismissAnimation };
 
 export interface WebDavSettings {
   server: string;
@@ -26,14 +32,20 @@ function createDeviceId(): string {
 
 export interface SettingsState {
   themeMode: ThemeMode;
+  miniPlayerStyle: MiniPlayerStyle;
+  playerDismissAnimation: PlayerDismissAnimation;
   qualityPreference: QualityPreference;
   autoFallback: boolean;
+  volume: number;
   webdav: WebDavSettings;
   providers: ProviderConfig[];
   deviceId: string;
   setThemeMode: (mode: ThemeMode) => void;
+  setMiniPlayerStyle: (style: MiniPlayerStyle) => void;
+  setPlayerDismissAnimation: (animation: PlayerDismissAnimation) => void;
   setQualityPreference: (quality: QualityPreference) => void;
   setAutoFallback: (enabled: boolean) => void;
+  setVolume: (volume: number) => void;
   updateWebDav: (patch: Partial<WebDavSettings>) => void;
   disconnectWebDav: () => void;
   updateProvider: (id: string, patch: Partial<ProviderConfig>) => void;
@@ -48,8 +60,11 @@ export const useSettingsStore = create<SettingsState>()(
   persist(
     (set) => ({
       themeMode: 'system',
+      miniPlayerStyle: 'card',
+      playerDismissAnimation: 'aura',
   qualityPreference: '320k',
   autoFallback: true,
+  volume: 1,
   webdav: {
     server: '',
     remotePath: DEFAULT_REMOTE_PATH,
@@ -61,8 +76,17 @@ export const useSettingsStore = create<SettingsState>()(
   deviceId: createDeviceId(),
 
   setThemeMode: (themeMode) => set({ themeMode }),
+  setMiniPlayerStyle: (miniPlayerStyle) => set({ miniPlayerStyle }),
+  setPlayerDismissAnimation: (playerDismissAnimation) =>
+    set({ playerDismissAnimation: normalizePlayerDismissAnimation(playerDismissAnimation) }),
   setQualityPreference: (qualityPreference) => set({ qualityPreference }),
   setAutoFallback: (autoFallback) => set({ autoFallback }),
+  setVolume: (volume) =>
+    set({
+      volume: Number.isFinite(volume)
+        ? Math.max(0, Math.min(1, Math.round(volume * 100) / 100))
+        : 1,
+    }),
   updateWebDav: (patch) =>
     set((state) => ({ webdav: { ...state.webdav, ...patch } })),
   disconnectWebDav: () =>
@@ -115,8 +139,11 @@ export const useSettingsStore = create<SettingsState>()(
       },
       partialize: (state) => ({
         themeMode: state.themeMode,
+        miniPlayerStyle: state.miniPlayerStyle,
+        playerDismissAnimation: state.playerDismissAnimation,
         qualityPreference: state.qualityPreference,
         autoFallback: state.autoFallback,
+        volume: state.volume,
         webdav: state.webdav,
         providers: state.providers,
         deviceId: state.deviceId,
@@ -126,6 +153,9 @@ export const useSettingsStore = create<SettingsState>()(
         return {
           ...currentState,
           ...persisted,
+          playerDismissAnimation: normalizePlayerDismissAnimation(
+            persisted.playerDismissAnimation ?? currentState.playerDismissAnimation,
+          ),
           webdav: {
             ...currentState.webdav,
             ...(persisted.webdav ?? {}),

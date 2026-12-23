@@ -2,7 +2,7 @@
   "expo": {
     "name": "MixWave",
     "slug": "mixwave",
-    "version": "1.0.0",
+    "version": "1.2.7",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "scheme": "mixwave",
@@ -16,7 +16,7 @@
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.mixwave.app",
-      "buildNumber": "1",
+      "buildNumber": "11",
       "infoPlist": {
         "UIBackgroundModes": ["audio"],
         "NSSupportsLiveActivities": true,
@@ -44,7 +44,8 @@
     },
     "plugins": [
       "expo-router",
-      "./plugins/withMixWaveIOSLiveActivity"
+      "./plugins/withMixWaveIOSLiveActivity",
+      "./plugins/withMixWaveIOSAuraPlayer"
     ],
     "web": {
       "bundler": "metro",

@@ -8,11 +8,13 @@ import {
   Text,
   View,
 } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import {
   BUILTIN_HOT_CHARTS,
+  NETEASE_DAILY_RECOMMEND_COLLECTION,
+  fetchDiscoverCollectionDetail,
   fetchDiscoverFeed,
   type DiscoverCollection,
 } from '../../src/core/playlist/DiscoverCatalog';
@@ -47,6 +49,7 @@ function SafeCoverImage({
 export default function DiscoverScreen(): React.ReactElement {
   const router = useRouter();
   const { colors } = useTheme();
+  const insets = useSafeAreaInsets();
   const {
     isDesktop,
     contentWidth,
@@ -62,7 +65,20 @@ export default function DiscoverScreen(): React.ReactElement {
     setLoading(true);
     try {
       const feed = await fetchDiscoverFeed({ forceRefresh });
-      setFeaturedPlaylists(feed.featuredPlaylists);
+      const dailyBase: DiscoverCollection = { ...NETEASE_DAILY_RECOMMEND_COLLECTION };
+      setFeaturedPlaylists([dailyBase, ...feed.featuredPlaylists]);
+      // Prefetch daily recommendation tracks so its cover is fresh and opening it is instant.
+      void fetchDiscoverCollectionDetail(dailyBase, { forceRefresh, timeoutMs: 8000 })
+        .then((detail) => {
+          setFeaturedPlaylists((prev) =>
+            prev.map((item) =>
+              item.id === dailyBase.id ? detail.collection : item,
+            ),
+          );
+        })
+        .catch(() => {
+          // Keep placeholder entry on transient failure.
+        });
       setHotCharts(feed.hotCharts);
     } finally {
       setLoading(false);
@@ -102,7 +118,7 @@ export default function DiscoverScreen(): React.ReactElement {
       : innerDesktopWidth;
 
   return (
-    <SafeAreaView style={[styles.safe, { backgroundColor: colors.bgGrouped }]} edges={['top']}>
+    <View style={[styles.safe, { backgroundColor: colors.bgGrouped, paddingTop: insets.top }]}>
       <ScrollView
         contentContainerStyle={[
           styles.content,
@@ -145,22 +161,17 @@ export default function DiscoverScreen(): React.ReactElement {
                   搜索歌曲、歌手、专辑
                 </Text>
               </Pressable>
-            ) : null}
+            ) : (
+              <Pressable
+                accessibilityRole="search"
+                accessibilityLabel="搜索歌曲、歌手、专辑"
+                onPress={openSearch}
+                style={styles.searchIconBtn}
+              >
+                <Ionicons name="search" size={24} color={colors.label} />
+              </Pressable>
+            )}
           </View>
-
-          {!isDesktop ? (
-            <Pressable
-              accessibilityRole="search"
-              accessibilityLabel="搜索歌曲、歌手、专辑"
-              onPress={openSearch}
-              style={[styles.searchBar, { backgroundColor: colors.fillSecondary }]}
-            >
-              <Ionicons name="search" size={19} color={colors.label2} />
-              <Text allowFontScaling style={[styles.searchPlaceholder, { color: colors.label2 }]}>
-                搜索歌曲、歌手、专辑
-              </Text>
-            </Pressable>
-          ) : null}
 
           <View style={styles.sectionHeader}>
             <Text allowFontScaling style={[styles.sectionTitle, { color: colors.label }]}>
@@ -361,7 +372,7 @@ export default function DiscoverScreen(): React.ReactElement {
           )}
         </View>
       </ScrollView>
-    </SafeAreaView>
+    </View>
   );
 }
 
@@ -377,8 +388,11 @@ const styles = StyleSheet.create({
     gap: spacing.md,
   },
   header: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
     paddingTop: spacing.sm,
-    gap: 2,
+    gap: spacing.md,
   },
   headerDesktop: {
     flexDirection: 'row',
@@ -387,6 +401,12 @@ const styles = StyleSheet.create({
     gap: spacing.lg,
     paddingTop: 0,
     marginBottom: spacing.xs,
+  },
+  searchIconBtn: {
+    width: touchTarget.minWidth,
+    height: touchTarget.minHeight,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   headerTitles: {
     gap: 2,

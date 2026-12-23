@@ -80,13 +80,166 @@ namespace MixWaveDesktop
     {
     }
 
+    internal sealed class SplashPanel : Panel
+    {
+        private readonly System.Windows.Forms.Timer _timer;
+        private readonly Stopwatch _stopwatch;
+        private readonly Func<double> _getDpiScale;
+
+        public SplashPanel(Func<double> getDpiScale)
+        {
+            _getDpiScale = getDpiScale;
+            DoubleBuffered = true;
+            SetStyle(
+                ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.UserPaint |
+                ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.ResizeRedraw,
+                true
+            );
+            BackColor = Color.FromArgb(242, 242, 247);
+            _stopwatch = Stopwatch.StartNew();
+            _timer = new System.Windows.Forms.Timer { Interval = 16 };
+            _timer.Tick += (s, e) => Invalidate();
+            _timer.Start();
+        }
+
+        public void StopAnimation()
+        {
+            if (_timer.Enabled)
+            {
+                _timer.Stop();
+            }
+            _stopwatch.Stop();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _timer.Stop();
+                _timer.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+
+        private static GraphicsPath CreateRoundedRect(RectangleF rect, float radius)
+        {
+            var path = new GraphicsPath();
+            float d = radius * 2f;
+            if (d > rect.Width) d = rect.Width;
+            if (d > rect.Height) d = rect.Height;
+            path.AddArc(rect.X, rect.Y, d, d, 180, 90);
+            path.AddArc(rect.Right - d, rect.Y, d, d, 270, 90);
+            path.AddArc(rect.Right - d, rect.Bottom - d, d, d, 0, 90);
+            path.AddArc(rect.X, rect.Bottom - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+
+            float scale = 1f;
+            try
+            {
+                scale = (float)Math.Max(1.0, _getDpiScale());
+            }
+            catch { }
+
+            double t = _stopwatch.Elapsed.TotalSeconds;
+            float cx = ClientSize.Width / 2f;
+            float cy = ClientSize.Height / 2f;
+
+            // Soft breathing pulse halo behind the icon
+            float pulse = (float)(0.5 + 0.5 * Math.Sin(t * 2.4));
+            float haloSize = (88f + pulse * 18f) * scale;
+            var haloRect = new RectangleF(cx - haloSize / 2f, cy - haloSize / 2f, haloSize, haloSize);
+            int haloAlpha = (int)(18 + pulse * 16);
+            using (var haloPath = CreateRoundedRect(haloRect, 24f * scale))
+            using (var haloBrush = new SolidBrush(Color.FromArgb(haloAlpha, 250, 35, 59)))
+            {
+                g.FillPath(haloBrush, haloPath);
+            }
+
+            // Soft drop shadow
+            float iconSize = 72f * scale;
+            float iconRadius = 18f * scale;
+            var shadowRect = new RectangleF(cx - iconSize / 2f, cy - iconSize / 2f + 4f * scale, iconSize, iconSize);
+            using (var shadowPath = CreateRoundedRect(shadowRect, iconRadius))
+            using (var shadowBrush = new SolidBrush(Color.FromArgb(26, 180, 20, 40)))
+            {
+                g.FillPath(shadowBrush, shadowPath);
+            }
+
+            // Rounded brand gradient square
+            var iconRect = new RectangleF(cx - iconSize / 2f, cy - iconSize / 2f, iconSize, iconSize);
+            using (var iconPath = CreateRoundedRect(iconRect, iconRadius))
+            using (var bgBrush = new LinearGradientBrush(
+                iconRect,
+                Color.FromArgb(255, 62, 82),
+                Color.FromArgb(228, 22, 48),
+                LinearGradientMode.ForwardDiagonal))
+            {
+                g.FillPath(bgBrush, iconPath);
+            }
+
+            // Subtle top highlight sheen
+            var sheenRect = new RectangleF(iconRect.X, iconRect.Y, iconRect.Width, iconRect.Height * 0.48f);
+            using (var sheenPath = CreateRoundedRect(sheenRect, iconRadius))
+            using (var sheenBrush = new LinearGradientBrush(
+                sheenRect,
+                Color.FromArgb(46, 255, 255, 255),
+                Color.FromArgb(0, 255, 255, 255),
+                LinearGradientMode.Vertical))
+            {
+                g.FillPath(sheenBrush, sheenPath);
+            }
+
+            // 5 animated soundwave bars inside the icon
+            const int barCount = 5;
+            float barWidth = 4.6f * scale;
+            float barGap = 4.6f * scale;
+            float totalW = barCount * barWidth + (barCount - 1) * barGap;
+            float startX = cx - totalW / 2f;
+            float[] baseHeights = { 0.34f, 0.62f, 0.86f, 0.56f, 0.36f };
+            float[] phases = { 0.0f, 0.9f, 1.8f, 2.7f, 3.6f };
+            float maxBarH = iconSize * 0.56f;
+            float minBarH = iconSize * 0.16f;
+
+            using (var barBrush = new SolidBrush(Color.White))
+            {
+                for (int i = 0; i < barCount; i++)
+                {
+                    float wave = (float)(0.5 + 0.5 * Math.Sin(t * 4.4 - phases[i]));
+                    float ratio = baseHeights[i] * (0.45f + 0.55f * wave);
+                    float h = Math.Max(minBarH, Math.Min(maxBarH, maxBarH * ratio));
+                    float x = startX + i * (barWidth + barGap);
+                    float y = cy - h / 2f;
+                    var barRect = new RectangleF(x, y, barWidth, h);
+                    using (var barPath = CreateRoundedRect(barRect, barWidth / 2f))
+                    {
+                        g.FillPath(barBrush, barPath);
+                    }
+                }
+            }
+        }
+    }
+
     internal sealed class MainForm : Form
     {
         private const int WM_COMMAND = 0x0111;
+        private const int WM_DPICHANGED = 0x02E0;
         private const int THBN_CLICKED = 0x1800;
         private const uint BTN_PREV = 1001;
         private const uint BTN_PLAY_PAUSE = 1002;
         private const uint BTN_NEXT = 1003;
+        private const int BASE_MIN_WIDTH = 900;
+        private const int BASE_MIN_HEIGHT = 620;
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern uint RegisterWindowMessage(string lpString);
@@ -95,8 +248,11 @@ namespace MixWaveDesktop
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool DestroyIcon(IntPtr hIcon);
 
+        [DllImport("user32.dll")]
+        private static extern uint GetDpiForWindow(IntPtr hwnd);
+
         private readonly WebView2 _webView;
-        private readonly Label _loadingLabel;
+        private readonly SplashPanel _splashPanel;
         private readonly string _baseDir;
         private readonly string _serverUrl;
         private readonly int _port;
@@ -123,7 +279,7 @@ namespace MixWaveDesktop
 
             Text = "MixWave";
             BackColor = Color.FromArgb(242, 242, 247);
-            MinimumSize = new Size(900, 620);
+            ApplyDpiMinimumSize();
             StartPosition = FormStartPosition.CenterScreen;
             WindowState = FormWindowState.Maximized;
             KeyPreview = true;
@@ -137,16 +293,11 @@ namespace MixWaveDesktop
                 // Ignore icon extraction errors.
             }
 
-            _loadingLabel = new Label
+            _splashPanel = new SplashPanel(GetCurrentDpiScale)
             {
-                Text = "MixWave 正在启动…",
                 Dock = DockStyle.Fill,
-                TextAlign = ContentAlignment.MiddleCenter,
-                Font = new Font("Microsoft YaHei UI", 14f, FontStyle.Regular),
-                ForeColor = Color.FromArgb(60, 60, 67),
-                BackColor = Color.FromArgb(242, 242, 247),
             };
-            Controls.Add(_loadingLabel);
+            Controls.Add(_splashPanel);
 
             _webView = new WebView2
             {
@@ -159,6 +310,67 @@ namespace MixWaveDesktop
             KeyDown += OnMainKeyDown;
             Shown += OnMainShown;
             FormClosing += OnMainFormClosing;
+        }
+
+        private double GetCurrentDpiScale()
+        {
+            try
+            {
+                if (IsHandleCreated)
+                {
+                    uint dpi = GetDpiForWindow(Handle);
+                    if (dpi >= 96 && dpi <= 480)
+                    {
+                        return dpi / 96.0;
+                    }
+                }
+            }
+            catch
+            {
+                // Fallback to GDI DPI on older Windows builds.
+            }
+
+            try
+            {
+                using (Graphics g = CreateGraphics())
+                {
+                    if (g.DpiX >= 96f)
+                    {
+                        return g.DpiX / 96.0;
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore DPI query failures.
+            }
+
+            return 1.0;
+        }
+
+        private void ApplyDpiMinimumSize()
+        {
+            double scale = GetCurrentDpiScale();
+            int targetW = (int)Math.Round(BASE_MIN_WIDTH * scale);
+            int targetH = (int)Math.Round(BASE_MIN_HEIGHT * scale);
+
+            try
+            {
+                Rectangle area = IsHandleCreated
+                    ? Screen.FromHandle(Handle).WorkingArea
+                    : Screen.PrimaryScreen.WorkingArea;
+                if (area.Width > 0 && area.Height > 0)
+                {
+                    targetW = Math.Min(targetW, area.Width);
+                    targetH = Math.Min(targetH, area.Height);
+                }
+            }
+            catch
+            {
+                // Ignore screen query errors.
+            }
+
+            MinimumSize = new Size(Math.Max(480, targetW), Math.Max(360, targetH));
         }
 
         private void OnMainKeyDown(object sender, KeyEventArgs e)
@@ -257,11 +469,10 @@ namespace MixWaveDesktop
                 {
                     Log("NavigationCompleted success=" + args.IsSuccess + " status=" + args.WebErrorStatus);
                     _webView.Visible = true;
-                    _loadingLabel.Visible = false;
+                    _splashPanel.StopAnimation();
+                    _splashPanel.Visible = false;
                 };
 
-                _webView.Visible = true;
-                _loadingLabel.Visible = false;
                 EnsureTaskbarThumbButtons();
                 Log("Navigating to " + _serverUrl);
                 _webView.CoreWebView2.Navigate(_serverUrl);
@@ -543,12 +754,22 @@ namespace MixWaveDesktop
             }
         }
 
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            ApplyDpiMinimumSize();
+        }
+
         protected override void WndProc(ref Message m)
         {
             if (_wmTaskbarCreated != 0 && (uint)m.Msg == _wmTaskbarCreated)
             {
                 _thumbButtonsAdded = false;
                 EnsureTaskbarThumbButtons();
+            }
+            else if (m.Msg == WM_DPICHANGED)
+            {
+                BeginInvoke((Action)ApplyDpiMinimumSize);
             }
             else if (m.Msg == WM_COMMAND)
             {

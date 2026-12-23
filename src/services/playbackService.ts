@@ -87,6 +87,10 @@ export function createPlayerEngine(
 export function getPlayerEngine(): AudioPlayerEngine {
   if (!engine) {
     engine = createPlayerEngine();
+    const savedVolume = useSettingsStore.getState().volume;
+    if (typeof savedVolume === 'number' && Number.isFinite(savedVolume) && savedVolume !== 1) {
+      void engine.setVolume(savedVolume);
+    }
   }
   return engine;
 }
@@ -121,8 +125,8 @@ export function playNext(): void {
   void getPlayerEngine().next();
 }
 
-export function playPrevious(): void {
-  void getPlayerEngine().previous();
+export function playPrevious(forceOrEvent?: boolean | unknown): void {
+  void getPlayerEngine().previous({ forcePreviousTrack: forceOrEvent === true });
 }
 
 export function seekTo(positionMs: number): void {
@@ -133,8 +137,30 @@ export function setRepeatMode(mode: RepeatMode): void {
   getPlayerEngine().setRepeatMode(mode);
 }
 
+export function setShuffle(enabled: boolean): void {
+  getPlayerEngine().setShuffle(enabled);
+}
+
 export function toggleShuffle(): void {
   getPlayerEngine().toggleShuffle();
+}
+
+export function setVolume(volume: number): void {
+  const clamped = Number.isFinite(volume)
+    ? Math.max(0, Math.min(1, Math.round(volume * 100) / 100))
+    : 1;
+  useSettingsStore.getState().setVolume(clamped);
+  void getPlayerEngine().setVolume(clamped);
+}
+
+export function adjustVolume(delta: number): void {
+  const state = usePlayerStore.getState();
+  const base = state.muted ? 0 : state.volume;
+  setVolume(base + delta);
+}
+
+export function toggleMute(): void {
+  void getPlayerEngine().toggleMute();
 }
 
 export function togglePlayForTrack(track: UnifiedTrack, queue?: UnifiedTrack[]): void {

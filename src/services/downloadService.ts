@@ -121,10 +121,32 @@ async function resolveDownloadUrl(
     candidates.push(item);
   }
 
-  for (const candidate of candidates) {
-    const resolved = await resolveBindingForDownload(candidate, quality);
+  if (candidates.length === 1) {
+    const resolved = await resolveBindingForDownload(candidates[0], quality);
     if (resolved?.playUrl) {
       return { ...resolved, coverUrl: track.meta.coverUrl };
+    }
+  } else if (candidates.length > 1) {
+    // Race all candidate bindings for this quality tier in parallel so one slow
+    // or blocked provider never stalls the download start for 5-15 seconds.
+    const raced = await new Promise<ResolvedDownloadSource | null>((resolve) => {
+      let remaining = candidates.length;
+      let settled = false;
+      for (const candidate of candidates) {
+        void resolveBindingForDownload(candidate, quality).then((res) => {
+          if (settled) return;
+          if (res?.playUrl) {
+            settled = true;
+            resolve(res);
+            return;
+          }
+          remaining -= 1;
+          if (remaining === 0) resolve(null);
+        });
+      }
+    });
+    if (raced?.playUrl) {
+      return { ...raced, coverUrl: track.meta.coverUrl };
     }
   }
 
@@ -174,7 +196,14 @@ export function getDownloadManager(): DownloadManager {
     },
   });
   useDownloadStore.getState().setRecords(manager.listDownloads());
+  void manager.hydrate();
   return manager;
+}
+
+export function hydrateDownloads(): Promise<void> {
+  return getDownloadManager()
+    .hydrate()
+    .then(() => undefined);
 }
 
 export function syncDownloadQualityPreference(): void {

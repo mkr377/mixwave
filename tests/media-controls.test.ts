@@ -55,7 +55,7 @@ vi.mock('expo-file-system', () => ({
 vi.mock('../src/services/playbackService', () => ({
   togglePlayPause: () => mockPlayback.togglePlayPause(),
   playNext: () => mockPlayback.playNext(),
-  playPrevious: () => mockPlayback.playPrevious(),
+  playPrevious: (force?: unknown) => mockPlayback.playPrevious(force),
   seekTo: (ms: number) => mockPlayback.seekTo(ms),
 }));
 
@@ -63,6 +63,8 @@ vi.mock('../src/services/coverEnrichService', () => ({
   enrichMissingTrackCovers: vi.fn().mockResolvedValue(undefined),
 }));
 
+import { fetchWithTimeout } from '../src/core/sources/adapter';
+import { createAndroidBackgroundFetch } from '../src/platform/androidBackgroundFetch';
 import { useLibraryStore } from '../src/store/libraryStore';
 import { usePlayerStore } from '../src/store/playerStore';
 import {
@@ -224,6 +226,7 @@ describe('media controls & dynamic island cover support', () => {
 
     emit?.({ command: 'previous' });
     expect(mockPlayback.playPrevious).toHaveBeenCalledTimes(1);
+    expect(mockPlayback.playPrevious).toHaveBeenCalledWith(true);
 
     emit?.({ command: 'seek', positionMs: 42000 });
     expect(mockPlayback.seekTo).toHaveBeenCalledWith(42000);
@@ -260,6 +263,107 @@ describe('media controls & dynamic island cover support', () => {
       const manifest = fs.readFileSync(manifestPath, 'utf8');
       expect(manifest).toContain('android:name=".MixWaveMediaService"');
       expect(manifest).toContain('android:foregroundServiceType="mediaPlayback"');
+      expect(manifest).toContain('android:name=".MixWaveMediaActionReceiver"');
+    }
+  });
+
+  it('resolves Android background fetch without setTimeout and forwards native xhr.timeout', async () => {
+    const origXhr = globalThis.XMLHttpRequest;
+    const origSetTimeout = globalThis.setTimeout;
+    const created: Array<{
+      method: string;
+      url: string;
+      timeout: number;
+      headers: Record<string, string>;
+      triggerLoad: (status: number, body: string, rawHeaders?: string) => void;
+      triggerTimeout: () => void;
+    }> = [];
+
+    class MockXHR {
+      status = 0;
+      statusText = '';
+      response = '';
+      responseText = '';
+      responseType = '';
+      responseURL = '';
+      timeout = 0;
+      withCredentials = false;
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      ontimeout: (() => void) | null = null;
+      onabort: (() => void) | null = null;
+      private method = 'GET';
+      private url = '';
+      private reqHeaders: Record<string, string> = {};
+      private respHeaders = '';
+
+      open(method: string, url: string) {
+        this.method = method;
+        this.url = url;
+        this.responseURL = url;
+      }
+      setRequestHeader(k: string, v: string) {
+        this.reqHeaders[k] = v;
+      }
+      getAllResponseHeaders() {
+        return this.respHeaders;
+      }
+      abort() {
+        this.onabort?.();
+      }
+      send() {
+        created.push({
+          method: this.method,
+          url: this.url,
+          timeout: this.timeout,
+          headers: { ...this.reqHeaders },
+          triggerLoad: (status, body, rawHeaders = 'Content-Type: application/json\r\n') => {
+            this.status = status;
+            this.statusText = 'OK';
+            this.response = body;
+            this.responseText = body;
+            this.respHeaders = rawHeaders;
+            this.onload?.();
+          },
+          triggerTimeout: () => {
+            this.ontimeout?.();
+          },
+        });
+      }
+    }
+
+    // Freeze setTimeout completely (simulating React Native JavaTimerManager.onHostPause).
+    const frozenSetTimeout = vi.fn(() => 999 as unknown as ReturnType<typeof setTimeout>);
+    globalThis.XMLHttpRequest = MockXHR as unknown as typeof XMLHttpRequest;
+    globalThis.setTimeout = frozenSetTimeout as unknown as typeof setTimeout;
+
+    try {
+      const bgFetch = createAndroidBackgroundFetch();
+      const pending = fetchWithTimeout(
+        bgFetch,
+        'https://mobi.kuwo.cn/mobi.s?f=web&rid=123',
+        { headers: { 'X-Test': 'bg' } },
+        4500,
+      );
+
+      expect(created).toHaveLength(1);
+      expect(created[0].timeout).toBe(4500);
+      expect(created[0].headers['X-Test']).toBe('bg');
+
+      created[0].triggerLoad(200, JSON.stringify({ ok: true, url: 'https://cdn/track.mp3' }));
+      const res = await pending;
+      expect(res.status).toBe(200);
+      expect(res.headers.get('content-type')).toBe('application/json');
+      await expect(res.json()).resolves.toEqual({ ok: true, url: 'https://cdn/track.mp3' });
+
+      const pendingTimeout = fetchWithTimeout(bgFetch, 'https://slow.example/api', {}, 3200);
+      expect(created).toHaveLength(2);
+      expect(created[1].timeout).toBe(3200);
+      created[1].triggerTimeout();
+      await expect(pendingTimeout).rejects.toThrow(/timed out/i);
+    } finally {
+      globalThis.XMLHttpRequest = origXhr;
+      globalThis.setTimeout = origSetTimeout;
     }
   });
 });

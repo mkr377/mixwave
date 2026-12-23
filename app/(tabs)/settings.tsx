@@ -8,12 +8,18 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
-import { AppSwitch, GlassSurface } from '../../src/components';
+import appJson from '../../app.json';
+import { AppSwitch } from '../../src/components';
 import { useResponsive, useTheme } from '../../src/theme';
 import { radii, spacing, typeScale, touchTarget } from '../../src/theme/tokens';
-import { useSettingsStore, type ThemeMode } from '../../src/store/settingsStore';
+import {
+  useSettingsStore,
+  type MiniPlayerStyle,
+  type PlayerDismissAnimation,
+  type ThemeMode,
+} from '../../src/store/settingsStore';
 import { useSyncStore } from '../../src/store/syncStore';
 import { useSourceStore } from '../../src/store/sourceStore';
 import { useDownloadStore } from '../../src/store/downloadStore';
@@ -44,9 +50,17 @@ function SectionCard({
       <Text allowFontScaling style={[styles.sectionTitle, { color: colors.label2 }]}>
         {title}
       </Text>
-      <GlassSurface style={styles.card} borderRadius={radii.lg}>
+      <View
+        style={[
+          styles.card,
+          {
+            backgroundColor: colors.bgCell,
+            borderColor: colors.separator,
+          },
+        ]}
+      >
         {children}
-      </GlassSurface>
+      </View>
     </View>
   );
 }
@@ -55,6 +69,19 @@ const THEME_OPTIONS: Array<{ value: ThemeMode; label: string }> = [
   { value: 'system', label: '跟随系统' },
   { value: 'light', label: '浅色' },
   { value: 'dark', label: '深色' },
+];
+
+const MINI_PLAYER_STYLE_OPTIONS: Array<{ value: MiniPlayerStyle; label: string }> = [
+  { value: 'card', label: '经典卡片' },
+  { value: 'capsule', label: '黑胶胶囊' },
+];
+
+const PLAYER_DISMISS_ANIMATION_OPTIONS: Array<{
+  value: PlayerDismissAnimation;
+  label: string;
+}> = [
+  { value: 'aura', label: '灵动缩放' },
+  { value: 'classic', label: '经典下拉' },
 ];
 
 const QUALITY_OPTIONS: Array<{ value: QualityLevel; label: string }> = [
@@ -75,10 +102,15 @@ const PROVIDER_URL_PLACEHOLDER: Record<string, string> = {
 
 export default function SettingsScreen(): React.ReactElement {
   const { colors, isDark } = useTheme();
+  const insets = useSafeAreaInsets();
   const { isDesktop, contentWidth, contentPadding } = useResponsive();
   const useTwoColumns = isDesktop && contentWidth >= 860;
   const themeMode = useSettingsStore((s) => s.themeMode);
   const setThemeMode = useSettingsStore((s) => s.setThemeMode);
+  const miniPlayerStyle = useSettingsStore((s) => s.miniPlayerStyle);
+  const setMiniPlayerStyle = useSettingsStore((s) => s.setMiniPlayerStyle);
+  const playerDismissAnimation = useSettingsStore((s) => s.playerDismissAnimation);
+  const setPlayerDismissAnimation = useSettingsStore((s) => s.setPlayerDismissAnimation);
   const qualityPreference = useSettingsStore((s) => s.qualityPreference);
   const setQualityPreference = useSettingsStore((s) => s.setQualityPreference);
   const autoFallback = useSettingsStore((s) => s.autoFallback);
@@ -220,6 +252,78 @@ export default function SettingsScreen(): React.ReactElement {
           );
         })}
       </View>
+      {!isDesktop ? (
+        <View style={[styles.subSettingBlock, { borderTopColor: colors.separator }]}>
+          <Text allowFontScaling style={[styles.subSettingLabel, { color: colors.label }]}>
+            悬浮播放条样式
+          </Text>
+          <View style={styles.segmentRow}>
+            {MINI_PLAYER_STYLE_OPTIONS.map((option) => {
+              const active = miniPlayerStyle === option.value;
+              return (
+                <Pressable
+                  key={option.value}
+                  accessibilityRole="button"
+                  accessibilityLabel={`悬浮播放条样式：${option.label}`}
+                  onPress={() => setMiniPlayerStyle(option.value)}
+                  style={[
+                    styles.segment,
+                    {
+                      backgroundColor: active ? colors.accentFill : colors.fillSecondary,
+                    },
+                  ]}
+                >
+                  <Text
+                    allowFontScaling
+                    style={[
+                      styles.segmentText,
+                      { color: active ? colors.onAccent : colors.label },
+                    ]}
+                  >
+                    {option.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        </View>
+      ) : null}
+      {!isDesktop ? (
+        <View style={[styles.subSettingBlock, { borderTopColor: colors.separator }]}>
+          <Text allowFontScaling style={[styles.subSettingLabel, { color: colors.label }]}>
+            歌词页下拉动效
+          </Text>
+          <View style={styles.segmentRow}>
+            {PLAYER_DISMISS_ANIMATION_OPTIONS.map((option) => {
+              const active = playerDismissAnimation === option.value;
+              return (
+                <Pressable
+                  key={option.value}
+                  accessibilityRole="button"
+                  accessibilityLabel={`歌词页下拉动效：${option.label}`}
+                  onPress={() => setPlayerDismissAnimation(option.value)}
+                  style={[
+                    styles.segment,
+                    {
+                      backgroundColor: active ? colors.accentFill : colors.fillSecondary,
+                    },
+                  ]}
+                >
+                  <Text
+                    allowFontScaling
+                    style={[
+                      styles.segmentText,
+                      { color: active ? colors.onAccent : colors.label },
+                    ]}
+                  >
+                    {option.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        </View>
+      ) : null}
     </SectionCard>
   );
 
@@ -635,7 +739,7 @@ export default function SettingsScreen(): React.ReactElement {
   const innerMaxWidth = Math.min(1160, Math.max(480, contentWidth - contentPadding * 2));
 
   return (
-    <SafeAreaView style={[styles.safe, { backgroundColor: colors.bgGrouped }]} edges={['top']}>
+    <View style={[styles.safe, { backgroundColor: colors.bgGrouped, paddingTop: insets.top }]}>
       <ScrollView
         contentContainerStyle={[
           styles.content,
@@ -677,11 +781,12 @@ export default function SettingsScreen(): React.ReactElement {
           )}
 
           <Text allowFontScaling style={[styles.about, { color: colors.label2 }]}>
-            MixWave 1.0.0 · 多源聚合音乐客户端{'\n'}设备 ID：{deviceId}
+            MixWave {appJson.expo.version} ({appJson.expo.ios.buildNumber}) · 多源聚合音乐客户端
+            {'\n'}设备 ID：{deviceId}
           </Text>
         </View>
       </ScrollView>
-    </SafeAreaView>
+    </View>
   );
 }
 
@@ -724,6 +829,8 @@ const styles = StyleSheet.create({
   },
   card: {
     padding: spacing.lg,
+    borderRadius: radii.lg,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   segmentRow: {
     flexDirection: 'row',
@@ -737,6 +844,16 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   segmentText: {
+    ...typeScale.subhead,
+    fontWeight: '600',
+  },
+  subSettingBlock: {
+    marginTop: spacing.md,
+    paddingTop: spacing.md,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    gap: spacing.sm,
+  },
+  subSettingLabel: {
     ...typeScale.subhead,
     fontWeight: '600',
   },

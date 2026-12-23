@@ -9,11 +9,11 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import type { UnifiedTrack } from '../src/core/models';
-import { DesktopPageShell, MiniPlayer, TrackRow } from '../src/components';
+import { DesktopPageShell, TrackRow } from '../src/components';
 import { useResponsive, useTheme } from '../src/theme';
 import { radii, spacing, typeScale, touchTarget } from '../src/theme/tokens';
 import { useLibraryStore } from '../src/store/libraryStore';
@@ -26,6 +26,7 @@ export default function SearchScreen(): React.ReactElement {
   const router = useRouter();
   const params = useLocalSearchParams<{ q?: string }>();
   const { colors } = useTheme();
+  const insets = useSafeAreaInsets();
   const { isDesktop, contentWidth, contentPadding } = useResponsive();
   const innerDesktopWidth = Math.min(1040, Math.max(480, contentWidth - contentPadding * 2));
   const favorites = useLibraryStore((s) => s.favorites);
@@ -104,7 +105,16 @@ export default function SearchScreen(): React.ReactElement {
 
   return (
     <DesktopPageShell activeKey="search">
-    <SafeAreaView style={[styles.safe, { backgroundColor: colors.bgGrouped }]} edges={['top', 'bottom']}>
+    <View
+      style={[
+        styles.safe,
+        {
+          backgroundColor: colors.bgGrouped,
+          paddingTop: insets.top,
+          paddingBottom: insets.bottom,
+        },
+      ]}
+    >
       <View
         style={[
           styles.topBar,
@@ -289,13 +299,7 @@ export default function SearchScreen(): React.ReactElement {
         )}
         </View>
       </ScrollView>
-
-      {!isDesktop ? (
-        <View pointerEvents="box-none" style={styles.miniWrap}>
-          <MiniPlayer />
-        </View>
-      ) : null}
-    </SafeAreaView>
+    </View>
     </DesktopPageShell>
   );
 }

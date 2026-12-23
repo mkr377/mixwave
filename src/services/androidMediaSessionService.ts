@@ -4,6 +4,7 @@ import {
   PermissionsAndroid,
   Platform,
 } from 'react-native';
+import { installAndroidBackgroundFetch } from '../platform/androidBackgroundFetch';
 import { useLibraryStore } from '../store/libraryStore';
 import { usePlayerStore } from '../store/playerStore';
 import { buildCoverCandidates } from '../utils/coverUrl';
@@ -26,6 +27,7 @@ export interface AndroidNowPlayingPayload {
   album: string;
   coverUrl: string;
   isPlaying: boolean;
+  isLoading?: boolean;
   positionMs: number;
   durationMs: number;
 }
@@ -42,7 +44,8 @@ interface AndroidMediaCommandEvent {
   positionMs?: number;
 }
 
-const PROGRESS_THROTTLE_MS = 2000;
+const PROGRESS_THROTTLE_MS = 15000;
+const POSITION_JUMP_SYNC_MS = 2500;
 let notificationPermissionRequested = false;
 
 export function normalizeMediaCoverUrl(raw?: string): string {
@@ -83,6 +86,7 @@ async function ensureAndroidNotificationPermissionOnce(): Promise<void> {
  * supports headset/Bluetooth controls. No-op on non-Android platforms.
  */
 export function startAndroidMediaSessionLifecycle(): () => void {
+  installAndroidBackgroundFetch();
   const nativeModule = getNativeModule();
   if (!nativeModule) {
     return () => {};
@@ -91,7 +95,9 @@ export function startAndroidMediaSessionLifecycle(): () => void {
   let lastTrackKey = '';
   let lastCoverUrl = '';
   let lastPlaying: boolean | null = null;
+  let lastLoading: boolean | null = null;
   let lastDurationMs = -1;
+  let lastPositionMs = -1;
   let lastProgressPushAt = 0;
 
   let activeResolveSignature = '';
@@ -106,7 +112,10 @@ export function startAndroidMediaSessionLifecycle(): () => void {
         lastTrackKey = '';
         lastCoverUrl = '';
         lastPlaying = null;
+        lastLoading = null;
         lastDurationMs = -1;
+        lastPositionMs = -1;
+        lastProgressPushAt = 0;
         activeResolveSignature = '';
         try {
           nativeModule.clearNowPlaying();
@@ -146,25 +155,38 @@ export function startAndroidMediaSessionLifecycle(): () => void {
     const positionMs = Math.max(0, Math.round(state.positionMs));
     const now = Date.now();
 
+    const expectedPositionMs =
+      lastPositionMs >= 0 && lastProgressPushAt > 0
+        ? lastPlaying
+          ? lastPositionMs + Math.max(0, now - lastProgressPushAt)
+          : lastPositionMs
+        : positionMs;
+    const positionJumped =
+      lastPositionMs >= 0 && Math.abs(positionMs - expectedPositionMs) >= POSITION_JUMP_SYNC_MS;
+
     const metaChanged =
       force ||
       track.canonicalKey !== lastTrackKey ||
       coverUrl !== lastCoverUrl ||
       state.isPlaying !== lastPlaying ||
-      Math.abs(durationMs - lastDurationMs) >= 1500;
+      state.isLoading !== lastLoading ||
+      Math.abs(durationMs - lastDurationMs) >= 1500 ||
+      positionJumped;
 
     if (!metaChanged && now - lastProgressPushAt < PROGRESS_THROTTLE_MS) {
       return;
     }
 
-    if (state.isPlaying) {
+    if (state.isPlaying || state.isLoading) {
       void ensureAndroidNotificationPermissionOnce();
     }
 
     lastTrackKey = track.canonicalKey;
     lastCoverUrl = coverUrl;
     lastPlaying = state.isPlaying;
+    lastLoading = state.isLoading;
     lastDurationMs = durationMs;
+    lastPositionMs = positionMs;
     lastProgressPushAt = now;
 
     try {
@@ -175,6 +197,7 @@ export function startAndroidMediaSessionLifecycle(): () => void {
         album: track.meta.album ?? '',
         coverUrl,
         isPlaying: state.isPlaying,
+        isLoading: state.isLoading,
         positionMs,
         durationMs,
       });
@@ -215,7 +238,7 @@ export function startAndroidMediaSessionLifecycle(): () => void {
           playNext();
           break;
         case 'previous':
-          playPrevious();
+          playPrevious(true);
           break;
         case 'seek':
           if (typeof event.positionMs === 'number' && Number.isFinite(event.positionMs)) {

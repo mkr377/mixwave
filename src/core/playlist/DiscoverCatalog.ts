@@ -13,7 +13,20 @@ import {
 import { buildCanonicalKey } from '../sources/fingerprint';
 import { importExternalPlaylist } from './PlaylistImporter';
 
-export type DiscoverCollectionSource = 'kuwo-playlist' | 'kuwo-chart' | 'netease-chart';
+export type DiscoverCollectionSource =
+  | 'kuwo-playlist'
+  | 'kuwo-chart'
+  | 'netease-chart'
+  | 'netease-daily';
+
+export const NETEASE_DAILY_RECOMMEND_COLLECTION: DiscoverCollection = {
+  id: 'ne-daily-recommend',
+  source: 'netease-daily',
+  sourceId: 'daily',
+  title: '每日推荐',
+  subtitle: '每日精选 30 首好歌',
+  trackCount: 30,
+};
 
 export interface DiscoverCollection {
   id: string;
@@ -391,6 +404,80 @@ async function fetchKuwoChartDetail(
   };
 }
 
+async function fetchNeteaseDailyDetail(
+  collection: DiscoverCollection,
+  fetchImpl: typeof fetch,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<DiscoverCollectionDetail> {
+  const res = await fetchWithTimeout(
+    fetchImpl,
+    'https://music.163.com/api/v3/discovery/recommend/songs',
+    {
+      signal,
+      headers: {
+        'User-Agent': DEFAULT_BROWSER_UA,
+        Referer: 'https://music.163.com/',
+      },
+    },
+    timeoutMs,
+  );
+  if (!res.ok) {
+    throw new Error(`加载每日推荐失败 (HTTP ${res.status})`);
+  }
+  const json = asRecord(await res.json());
+  const data = asRecord(json.data);
+  const list = asArray(data.dailySongs);
+  const tracks: UnifiedTrack[] = [];
+  const seen = new Set<string>();
+
+  for (const item of list) {
+    const rec = asRecord(item);
+    const id = str(rec.id).trim();
+    const title = stripHtml(str(rec.name));
+    if (!id || !title || seen.has(id)) continue;
+    seen.add(id);
+
+    const arList = asArray(rec.ar).length > 0 ? asArray(rec.ar) : asArray(rec.artists);
+    const artists = arList
+      .map((a) => stripHtml(str(asRecord(a).name)))
+      .filter(Boolean);
+    const al = asRecord(rec.al ?? rec.album);
+    const album = stripHtml(str(al.name)) || undefined;
+    const coverUrl = toHttps(str(al.picUrl) || str(rec.picUrl));
+
+    const meta: TrackMeta = {
+      title,
+      artists: artists.length > 0 ? artists : ['未知歌手'],
+      album,
+      durationMs: normalizeDurationMs(rec.dt ?? rec.duration),
+      coverUrl,
+    };
+    const binding = {
+      providerId: 'netease',
+      sourceTrackId: id,
+      quality: '320k' as const,
+    };
+    tracks.push({
+      canonicalKey: buildCanonicalKey(meta),
+      meta,
+      primaryBinding: binding,
+      bindings: [binding],
+    });
+  }
+
+  return {
+    collection: {
+      ...collection,
+      title: collection.title || '每日推荐',
+      subtitle: tracks.length > 0 ? `每日精选 ${tracks.length} 首好歌` : collection.subtitle,
+      coverUrl: tracks[0]?.meta.coverUrl ?? collection.coverUrl,
+      trackCount: tracks.length,
+    },
+    tracks,
+  };
+}
+
 /**
  * Load full tracks for a real Discover collection (playlist or official chart).
  */
@@ -408,7 +495,9 @@ export async function fetchDiscoverCollectionDetail(
   const timeoutMs = options.timeoutMs ?? 12000;
   let detail: DiscoverCollectionDetail;
 
-  if (collection.source === 'kuwo-chart') {
+  if (collection.source === 'netease-daily') {
+    detail = await fetchNeteaseDailyDetail(collection, fetchImpl, timeoutMs, options.signal);
+  } else if (collection.source === 'kuwo-chart') {
     detail = await fetchKuwoChartDetail(collection, fetchImpl, timeoutMs, options.signal);
   } else if (collection.source === 'kuwo-playlist') {
     const imported = await importExternalPlaylist(collection.sourceId, {

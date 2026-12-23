@@ -48,8 +48,24 @@ export function resolveFetch(impl?: typeof fetch): typeof fetch {
   return fetch.bind(globalThis);
 }
 
+const signalTimeouts = new WeakMap<AbortSignal, number>();
+
+export function registerSignalTimeout(signal: AbortSignal | null | undefined, timeoutMs: number): void {
+  if (!signal || !Number.isFinite(timeoutMs) || timeoutMs <= 0) return;
+  const existing = signalTimeouts.get(signal);
+  signalTimeouts.set(signal, existing !== undefined ? Math.min(existing, timeoutMs) : timeoutMs);
+}
+
+export function getSignalTimeout(signal: AbortSignal | null | undefined): number | undefined {
+  if (!signal) return undefined;
+  return signalTimeouts.get(signal);
+}
+
 /**
  * Fetch with an internal timeout that also respects an external AbortSignal.
+ * Registers the effective timeout on the signal so Android's background-safe
+ * XHR fetch enforces it natively in OkHttp even when React Native's JS timer
+ * queue is paused in background / lock screen.
  */
 export async function fetchWithTimeout(
   fetchImpl: typeof fetch,
@@ -58,8 +74,12 @@ export async function fetchWithTimeout(
   timeoutMs = 8000,
 ): Promise<Response> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
   const external = init.signal;
+  const externalTimeout = getSignalTimeout(external);
+  const effectiveTimeoutMs =
+    externalTimeout !== undefined ? Math.min(timeoutMs, externalTimeout) : timeoutMs;
+  registerSignalTimeout(controller.signal, effectiveTimeoutMs);
+  const timer = setTimeout(() => controller.abort(), effectiveTimeoutMs);
   const onExternalAbort = () => controller.abort();
   if (external) {
     if (external.aborted) controller.abort();

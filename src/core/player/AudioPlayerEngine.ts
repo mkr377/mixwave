@@ -17,6 +17,7 @@ export type LoopMode = 'list' | 'single' | 'shuffle';
 export interface PlayerEngineState {
   queue: UnifiedTrack[];
   currentIndex: number;
+  nextIndex?: number;
   currentTrack: UnifiedTrack | null;
   isPlaying: boolean;
   isLoading: boolean;
@@ -24,6 +25,8 @@ export interface PlayerEngineState {
   durationMs: number;
   repeatMode: RepeatMode;
   shuffle: boolean;
+  volume: number;
+  muted: boolean;
   currentOrigin?: PlaybackOrigin;
   currentLocalUri?: string;
   sourceNotice?: PlaybackSourceNotice;
@@ -67,9 +70,15 @@ export class AudioPlayerEngine {
     durationMs: 0,
     repeatMode: 'off',
     shuffle: false,
+    volume: 1,
+    muted: false,
   };
+  private lastNonZeroVolume = 1;
   private loaded = false;
   private loadGeneration = 0;
+  private upcomingShuffleIndex: number | null = null;
+  private prefetchedTrackKey: string | null = null;
+  private prefetchingTrackKey: string | null = null;
 
   constructor(options: AudioPlayerEngineOptions) {
     this.backend = options.backend;
@@ -95,8 +104,56 @@ export class AudioPlayerEngine {
     };
   }
 
+  private computeRandomIndex(queueLength: number, currentIndex: number): number {
+    let candidate = Math.floor(this.random() * queueLength);
+    if (candidate === currentIndex) candidate = (candidate + 1) % queueLength;
+    return candidate;
+  }
+
+  private peekNextIndex(auto: boolean): number | null {
+    const { queue, currentIndex, shuffle, repeatMode } = this.state;
+    if (queue.length === 0) return null;
+    if (auto && repeatMode === 'one') return currentIndex;
+    if (shuffle && queue.length > 1) {
+      if (
+        this.upcomingShuffleIndex !== null &&
+        this.upcomingShuffleIndex >= 0 &&
+        this.upcomingShuffleIndex < queue.length &&
+        this.upcomingShuffleIndex !== currentIndex
+      ) {
+        return this.upcomingShuffleIndex;
+      }
+      return null;
+    }
+    const next = currentIndex + 1;
+    if (next < queue.length) return next;
+    if (repeatMode === 'all' || !auto) return 0;
+    return null;
+  }
+
   private setState(patch: Partial<PlayerEngineState>): void {
+    const prevShuffle = this.state.shuffle;
+    const prevIndex = this.state.currentIndex;
+    const prevQueueLength = this.state.queue.length;
     this.state = { ...this.state, ...patch };
+    const { queue, currentIndex, shuffle } = this.state;
+
+    if (!shuffle || queue.length <= 1 || currentIndex < 0 || currentIndex >= queue.length) {
+      this.upcomingShuffleIndex = null;
+    } else if (
+      !prevShuffle ||
+      currentIndex !== prevIndex ||
+      queue.length !== prevQueueLength ||
+      this.upcomingShuffleIndex === null ||
+      this.upcomingShuffleIndex < 0 ||
+      this.upcomingShuffleIndex >= queue.length ||
+      this.upcomingShuffleIndex === currentIndex
+    ) {
+      this.upcomingShuffleIndex = this.computeRandomIndex(queue.length, currentIndex);
+    }
+
+    const nextIndex = this.peekNextIndex(false);
+    this.state = { ...this.state, nextIndex: nextIndex ?? undefined };
     this.onStateChange?.(this.getState());
   }
 
@@ -263,10 +320,13 @@ export class AudioPlayerEngine {
     const generation = ++this.loadGeneration;
     const rollback = this.captureRollbackSnapshot();
     this.setState({ isLoading: true, error: undefined });
+    void this.backend.beginTransitionKeepAlive?.().catch(() => undefined);
 
     const failAndRollback = (message: string) => {
       if (generation !== this.loadGeneration) return;
+      void this.backend.endTransitionKeepAlive?.().catch(() => undefined);
       this.loaded = rollback.loaded;
+      this.upcomingShuffleIndex = null;
       this.setState({
         ...rollback.state,
         isLoading: false,
@@ -412,14 +472,13 @@ export class AudioPlayerEngine {
     if (queue.length === 0) return null;
     if (auto && repeatMode === 'one') return currentIndex;
     if (shuffle && queue.length > 1) {
-      let candidate = Math.floor(this.random() * queue.length);
-      if (candidate === currentIndex) candidate = (candidate + 1) % queue.length;
+      const peeked = this.peekNextIndex(auto);
+      if (peeked !== null) return peeked;
+      const candidate = this.computeRandomIndex(queue.length, currentIndex);
+      this.upcomingShuffleIndex = candidate;
       return candidate;
     }
-    const next = currentIndex + 1;
-    if (next < queue.length) return next;
-    if (repeatMode === 'all' || !auto) return 0;
-    return null;
+    return this.peekNextIndex(auto);
   }
 
   async next(options: { auto?: boolean } = {}): Promise<void> {
@@ -441,10 +500,11 @@ export class AudioPlayerEngine {
     await this.playIndex(nextIndex);
   }
 
-  async previous(): Promise<void> {
+  async previous(options: { forcePreviousTrack?: boolean } = {}): Promise<void> {
     const { queue, currentIndex } = this.state;
     if (queue.length === 0) return;
-    if (this.state.positionMs > 3000) {
+    const forcePreviousTrack = options.forcePreviousTrack === true;
+    if ((!forcePreviousTrack || queue.length <= 1) && this.state.positionMs > 3000) {
       await this.seek(0);
       return;
     }
@@ -456,8 +516,19 @@ export class AudioPlayerEngine {
     this.setState({ repeatMode: mode });
   }
 
+  setShuffle(enabled: boolean): void {
+    if (enabled) {
+      this.setState({
+        shuffle: true,
+        repeatMode: this.state.repeatMode === 'one' ? 'all' : this.state.repeatMode,
+      });
+    } else {
+      this.setState({ shuffle: false });
+    }
+  }
+
   toggleShuffle(): void {
-    this.setState({ shuffle: !this.state.shuffle });
+    this.setShuffle(!this.state.shuffle);
   }
 
   /** Derive the user-facing loop mode from repeatMode + shuffle. */
@@ -541,7 +612,68 @@ export class AudioPlayerEngine {
     this.setState(patch);
     if (status.didJustFinish) {
       void this.handleTrackEnded();
+      return;
     }
+    if (status.isPlaying && this.resolver && !this.state.isLoading) {
+      const duration = status.durationMs > 0 ? status.durationMs : this.state.durationMs;
+      const remaining = duration > 0 ? duration - status.positionMs : Number.POSITIVE_INFINITY;
+      if (status.positionMs >= 5000 && remaining <= 30_000) {
+        this.maybePrefetchNextTrack();
+      }
+    }
+  }
+
+  /**
+   * Quietly pre-resolves the next sequential track's play URL shortly before the
+   * current track ends so background track transitions (especially on iOS) have
+   * near-zero resolution latency.
+   */
+  private maybePrefetchNextTrack(): void {
+    if (!this.resolver) return;
+    const { queue, currentIndex, shuffle, repeatMode } = this.state;
+    if (queue.length <= 1 || shuffle || repeatMode === 'one') return;
+    const nextIndex = currentIndex + 1 < queue.length
+      ? currentIndex + 1
+      : repeatMode === 'all'
+        ? 0
+        : -1;
+    if (nextIndex < 0 || nextIndex === currentIndex) return;
+    const candidate = queue[nextIndex];
+    if (!candidate) return;
+    if (
+      this.prefetchedTrackKey === candidate.canonicalKey ||
+      this.prefetchingTrackKey === candidate.canonicalKey
+    ) {
+      return;
+    }
+    const existingUrl = candidate.primaryBinding.playUrl;
+    const expiresAt = candidate.primaryBinding.expiresAt;
+    const now = this.now();
+    if (existingUrl && (!expiresAt || expiresAt - now > 120_000)) {
+      this.prefetchedTrackKey = candidate.canonicalKey;
+      return;
+    }
+
+    const targetKey = candidate.canonicalKey;
+    this.prefetchingTrackKey = targetKey;
+    void this.resolver
+      .resolvePlayback(candidate, { now, probe: false })
+      .then((res) => {
+        if (!res.ok) return;
+        this.prefetchedTrackKey = targetKey;
+        const idx = this.state.queue.findIndex((t) => t.canonicalKey === targetKey);
+        if (idx >= 0) {
+          const nextQueue = [...this.state.queue];
+          nextQueue[idx] = res.track;
+          this.state = { ...this.state, queue: nextQueue };
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.prefetchingTrackKey === targetKey) {
+          this.prefetchingTrackKey = null;
+        }
+      });
   }
 
   private async handleTrackEnded(): Promise<void> {
@@ -611,6 +743,30 @@ export class AudioPlayerEngine {
       this.setState({ isLoading: false, isPlaying: false, error: msg });
       this.onPlaybackFailed?.(result.track, msg);
     }
+  }
+
+  async setVolume(volume: number): Promise<void> {
+    const clamped = Number.isFinite(volume)
+      ? Math.max(0, Math.min(1, Math.round(volume * 100) / 100))
+      : 1;
+    const muted = clamped <= 0;
+    if (clamped > 0) {
+      this.lastNonZeroVolume = clamped;
+    }
+    this.setState({ volume: clamped, muted });
+    await this.backend.setVolume?.(clamped);
+  }
+
+  async toggleMute(): Promise<void> {
+    if (this.state.muted || this.state.volume <= 0) {
+      const restored = this.lastNonZeroVolume > 0 ? this.lastNonZeroVolume : 0.5;
+      this.setState({ volume: restored, muted: false });
+      await this.backend.setVolume?.(restored);
+      return;
+    }
+    this.lastNonZeroVolume = this.state.volume;
+    this.setState({ muted: true });
+    await this.backend.setVolume?.(0);
   }
 
   async dispose(): Promise<void> {

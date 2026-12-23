@@ -1,23 +1,82 @@
-import React from 'react';
+import React, { useCallback } from 'react';
 import { Platform, StyleSheet, View } from 'react-native';
 import { Tabs } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { BlurView } from 'expo-blur';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import {
-  DesktopPlayerBar,
-  DesktopSidebar,
-  MiniPlayer,
-} from '../../src/components';
+import { DesktopPlayerBar, DesktopSidebar } from '../../src/components';
 import { useResponsive, useTheme } from '../../src/theme';
 import { computeTabBarMetrics } from '../../src/theme/tokens';
+
+const AndroidTabBarBackground = React.memo(function AndroidTabBarBackground({
+  isDark,
+}: {
+  isDark: boolean;
+}): React.ReactElement {
+  return (
+    <View
+      style={[
+        StyleSheet.absoluteFill,
+        {
+          overflow: 'hidden',
+          backgroundColor: isDark
+            ? 'rgba(28, 28, 30, 0.18)'
+            : 'rgba(255, 255, 255, 0.14)',
+        },
+      ]}
+    >
+      <BlurView
+        intensity={45}
+        blurReductionFactor={2.5}
+        tint={isDark ? 'dark' : 'light'}
+        experimentalBlurMethod="dimezisBlurView"
+        style={StyleSheet.absoluteFill}
+        pointerEvents="none"
+      />
+    </View>
+  );
+});
 
 export default function TabsLayout(): React.ReactElement {
   const { colors, isDark } = useTheme();
   const insets = useSafeAreaInsets();
   const { isDesktop, sidebarWidth } = useResponsive();
-  const { tabBarHeight, tabBarPaddingBottom, miniPlayerBottom } =
+  const { tabBarHeight, tabBarPaddingBottom } =
     computeTabBarMetrics(insets.bottom);
+
+  const renderTabBarBackground = useCallback(() => {
+    if (Platform.OS === 'ios') {
+      return (
+        <BlurView
+          intensity={38}
+          tint={isDark ? 'dark' : 'light'}
+          style={[
+            StyleSheet.absoluteFill,
+            {
+              backgroundColor: isDark
+                ? 'rgba(28,28,30,0.28)'
+                : 'rgba(255,255,255,0.24)',
+            },
+          ]}
+        />
+      );
+    }
+    if (Platform.OS === 'android') {
+      return <AndroidTabBarBackground isDark={isDark} />;
+    }
+    return (
+      <View
+        style={[
+          StyleSheet.absoluteFill,
+          {
+            backgroundColor: isDark
+              ? 'rgba(28,28,30,0.95)'
+              : 'rgba(255,255,255,0.95)',
+          },
+        ]}
+      />
+    );
+  }, [isDark]);
 
   const tabsNode = (
     <Tabs
@@ -37,34 +96,7 @@ export default function TabsLayout(): React.ReactElement {
               paddingBottom: tabBarPaddingBottom,
               elevation: 0,
             },
-        tabBarBackground: isDesktop
-          ? undefined
-          : () =>
-              Platform.OS === 'ios' ? (
-                <BlurView
-                  intensity={38}
-                  tint={isDark ? 'dark' : 'light'}
-                  style={[
-                    StyleSheet.absoluteFill,
-                    {
-                      backgroundColor: isDark
-                        ? 'rgba(28,28,30,0.28)'
-                        : 'rgba(255,255,255,0.24)',
-                    },
-                  ]}
-                />
-              ) : (
-                <View
-                  style={[
-                    StyleSheet.absoluteFill,
-                    {
-                      backgroundColor: isDark
-                        ? 'rgba(28,28,30,0.95)'
-                        : 'rgba(255,255,255,0.95)',
-                    },
-                  ]}
-                />
-              ),
+        tabBarBackground: isDesktop ? undefined : renderTabBarBackground,
       }}
     >
       <Tabs.Screen
@@ -112,12 +144,6 @@ export default function TabsLayout(): React.ReactElement {
   return (
     <View style={[styles.root, { backgroundColor: colors.bgGrouped }]}>
       {tabsNode}
-      <View
-        pointerEvents="box-none"
-        style={[styles.miniWrap, { bottom: miniPlayerBottom }]}
-      >
-        <MiniPlayer />
-      </View>
     </View>
   );
 }

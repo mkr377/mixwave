@@ -11,6 +11,7 @@ import { isUnreliableCoverUrl } from '../utils/coverUrlCheck';
 export interface PlayerState {
   queue: UnifiedTrack[];
   currentIndex: number;
+  nextIndex?: number;
   currentTrack: UnifiedTrack | null;
   isPlaying: boolean;
   isLoading: boolean;
@@ -18,6 +19,8 @@ export interface PlayerState {
   durationMs: number;
   repeatMode: RepeatMode;
   shuffle: boolean;
+  volume: number;
+  muted: boolean;
   currentOrigin?: PlaybackOrigin;
   currentLocalUri?: string;
   sourceNotice?: PlaybackSourceNotice;
@@ -32,6 +35,8 @@ export interface PlayerState {
   setDurationMs: (durationMs: number) => void;
   setRepeatMode: (mode: RepeatMode) => void;
   setShuffle: (shuffle: boolean) => void;
+  setVolume: (volume: number) => void;
+  setMuted: (muted: boolean) => void;
   setSourceNotice: (notice: PlaybackSourceNotice | undefined) => void;
   setShowQueue: (show: boolean) => void;
   updateTrack: (track: UnifiedTrack) => void;
@@ -50,6 +55,7 @@ export interface PlayerState {
 const initialState = {
   queue: [] as UnifiedTrack[],
   currentIndex: -1,
+  nextIndex: undefined as number | undefined,
   currentTrack: null as UnifiedTrack | null,
   isPlaying: false,
   isLoading: false,
@@ -57,6 +63,8 @@ const initialState = {
   durationMs: 0,
   repeatMode: 'off' as RepeatMode,
   shuffle: false,
+  volume: 1,
+  muted: false,
   currentOrigin: undefined as PlaybackOrigin | undefined,
   currentLocalUri: undefined as string | undefined,
   sourceNotice: undefined as PlaybackSourceNotice | undefined,
@@ -68,20 +76,28 @@ export const usePlayerStore = create<PlayerState>()((set) => ({
   ...initialState,
 
   applyEngineState: (state) =>
-    set({
-      queue: state.queue,
-      currentIndex: state.currentIndex,
-      currentTrack: state.currentTrack,
-      isPlaying: state.isPlaying,
-      isLoading: state.isLoading,
-      positionMs: state.positionMs,
-      durationMs: state.durationMs,
-      repeatMode: state.repeatMode,
-      shuffle: state.shuffle,
-      currentOrigin: state.currentOrigin,
-      currentLocalUri: state.currentLocalUri,
-      sourceNotice: state.sourceNotice,
-      error: state.error,
+    set((prev) => {
+      const sameQueue =
+        prev.queue.length === state.queue.length &&
+        prev.queue.every((item, idx) => item === state.queue[idx]);
+      return {
+        queue: sameQueue ? prev.queue : state.queue,
+        currentIndex: state.currentIndex,
+        nextIndex: state.nextIndex,
+        currentTrack: state.currentTrack,
+        isPlaying: state.isPlaying,
+        isLoading: state.isLoading,
+        positionMs: state.positionMs,
+        durationMs: state.durationMs,
+        repeatMode: state.repeatMode,
+        shuffle: state.shuffle,
+        volume: state.volume,
+        muted: state.muted,
+        currentOrigin: state.currentOrigin,
+        currentLocalUri: state.currentLocalUri,
+        sourceNotice: state.sourceNotice,
+        error: state.error,
+      };
     }),
   setQueue: (queue, currentIndex = 0) =>
     set({
@@ -103,6 +119,8 @@ export const usePlayerStore = create<PlayerState>()((set) => ({
   setDurationMs: (durationMs) => set({ durationMs }),
   setRepeatMode: (repeatMode) => set({ repeatMode }),
   setShuffle: (shuffle) => set({ shuffle }),
+  setVolume: (volume) => set({ volume }),
+  setMuted: (muted) => set({ muted }),
   setSourceNotice: (sourceNotice) => set({ sourceNotice }),
   setShowQueue: (showQueue) => set({ showQueue }),
   updateTrack: (track) =>

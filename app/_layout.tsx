@@ -1,10 +1,16 @@
-import React, { useEffect } from 'react';
-import { Alert, Platform } from 'react-native';
-import { Stack } from 'expo-router';
+import '../src/platform/androidBackgroundFetch';
+import React, { useEffect, useLayoutEffect, useMemo, useRef } from 'react';
+import { Alert, Animated, Easing, NativeModules, Platform, StyleSheet, View } from 'react-native';
+import { Stack, usePathname } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
-import { SafeAreaProvider } from 'react-native-safe-area-context';
-import { ThemeProvider, useTheme } from '../src/theme';
+import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
+import { MiniPlayer } from '../src/components';
+import { AuraPlayerHost } from '../src/components/AuraPlayerHost';
+import { ThemeProvider, useResponsive, useTheme } from '../src/theme';
+import { computeTabBarMetrics } from '../src/theme/tokens';
+import { useSettingsStore } from '../src/store/settingsStore';
 import { setPlaybackFailureHandler } from '../src/services/playbackService';
+import { hydrateDownloads } from '../src/services/downloadService';
 import { startAutoSyncLifecycle } from '../src/services/syncService';
 import { startAndroidMediaSessionLifecycle } from '../src/services/androidMediaSessionService';
 import { startIOSLiveActivityLifecycle } from '../src/services/iosLiveActivityService';
@@ -15,8 +21,204 @@ function AppShell({ children }: { children: React.ReactNode }): React.ReactEleme
   return <>{children}</>;
 }
 
+const ANDROID_MINI_PLAYER_NATIVE_ID = 'mixwave-global-mini-player';
+
+const AndroidMiniPlayerShell = React.memo(function AndroidMiniPlayerShell({
+  bottom,
+  hidden,
+}: {
+  bottom: number;
+  hidden: boolean;
+}): React.ReactElement {
+  const staticStyle = useMemo(
+    () => [styles.globalMiniWrap, { bottom }],
+    [bottom],
+  );
+
+  return (
+    <View
+      nativeID={ANDROID_MINI_PLAYER_NATIVE_ID}
+      collapsable={false}
+      pointerEvents={hidden ? 'none' : 'box-none'}
+      style={staticStyle}
+    >
+      <MiniPlayer blurActive={!hidden} hidden={hidden} />
+    </View>
+  );
+});
+
+const MiniPlayerAnimatedShell = React.memo(function MiniPlayerAnimatedShell({
+  bottom,
+  hidden,
+  translateY,
+  opacity,
+}: {
+  bottom: number;
+  hidden: boolean;
+  translateY: Animated.Value;
+  opacity: Animated.Value;
+}): React.ReactElement {
+  const animatedStyle = useMemo(
+    () => [
+      styles.globalMiniWrap,
+      {
+        bottom,
+        opacity,
+        transform: [{ translateY }],
+      },
+    ],
+    [bottom, opacity, translateY],
+  );
+
+  return (
+    <Animated.View
+      pointerEvents={hidden ? 'none' : 'box-none'}
+      style={animatedStyle}
+    >
+      <MiniPlayer blurActive={!hidden} hidden={hidden} />
+    </Animated.View>
+  );
+});
+
+function GlobalMobileMiniPlayer(): React.ReactElement | null {
+  const pathname = usePathname();
+  const { isDesktop } = useResponsive();
+  const insets = useSafeAreaInsets();
+  const safeBottom = Math.round(insets.bottom);
+  const { miniPlayerBottom } = computeTabBarMetrics(safeBottom);
+
+  const isAndroid = Platform.OS === 'android';
+  const isPlayerRoute = pathname === '/player' || pathname.startsWith('/player/');
+  const isTabRoute =
+    pathname === '/' ||
+    pathname === '/discover' ||
+    pathname === '/library' ||
+    pathname === '/settings';
+  const detailBottom = Math.max(12, safeBottom + 8);
+  const detailOffsetDown = Math.max(0, miniPlayerBottom - detailBottom);
+  // On Android, CSS bottom stays fixed at miniPlayerBottom (so Tab routes sit at
+  // translationY = 0 on frame 0 with zero jump), and native ObjectAnimator drives
+  // translationY between 0 (Tab) and +detailOffsetDown (Detail) outside Fabric props.
+  const androidTargetOffsetY = isTabRoute ? 0 : detailOffsetDown;
+  const deltaY = isTabRoute ? -detailOffsetDown : 0;
+
+  const translateY = useRef(new Animated.Value(deltaY)).current;
+  const opacity = useRef(new Animated.Value(1)).current;
+  const prevIsPlayerRef = useRef(isPlayerRoute);
+  const lastTargetDeltaYRef = useRef(deltaY);
+  const androidInitializedRef = useRef(false);
+  const activeAnimRef = useRef<Animated.CompositeAnimation | null>(null);
+
+  useLayoutEffect(() => {
+    const wasPlayer = prevIsPlayerRef.current;
+    prevIsPlayerRef.current = isPlayerRoute;
+
+    if (isAndroid) {
+      const immediate = !androidInitializedRef.current;
+      androidInitializedRef.current = true;
+      NativeModules.MixWaveMediaControl?.syncMiniPlayerPosition?.(
+        androidTargetOffsetY,
+        isPlayerRoute,
+        wasPlayer && !isPlayerRoute,
+        immediate,
+      );
+      return;
+    }
+
+    if (isPlayerRoute) {
+      // Pre-stage off-screen while hidden so returning from /player animates
+      // smoothly upward on frame 0 without flashing at the final position.
+      activeAnimRef.current?.stop();
+      activeAnimRef.current = null;
+      translateY.stopAnimation();
+      opacity.stopAnimation();
+      translateY.setValue(deltaY + 96);
+      opacity.setValue(0);
+      lastTargetDeltaYRef.current = deltaY;
+      return;
+    }
+
+    if (wasPlayer) {
+      activeAnimRef.current?.stop();
+      translateY.stopAnimation();
+      opacity.stopAnimation();
+      translateY.setValue(deltaY + 92);
+      opacity.setValue(0);
+      lastTargetDeltaYRef.current = deltaY;
+      const anim = Animated.parallel([
+        Animated.timing(translateY, {
+          toValue: deltaY,
+          duration: 280,
+          easing: Easing.out(Easing.cubic),
+          useNativeDriver: true,
+        }),
+        Animated.timing(opacity, {
+          toValue: 1,
+          duration: 220,
+          easing: Easing.out(Easing.quad),
+          useNativeDriver: true,
+        }),
+      ]);
+      activeAnimRef.current = anim;
+      anim.start(() => {
+        if (activeAnimRef.current === anim) {
+          activeAnimRef.current = null;
+        }
+      });
+      return;
+    }
+
+    if (deltaY === lastTargetDeltaYRef.current) {
+      return;
+    }
+
+    lastTargetDeltaYRef.current = deltaY;
+    activeAnimRef.current?.stop();
+    opacity.setValue(1);
+    const anim = Animated.timing(translateY, {
+      toValue: deltaY,
+      duration: 210,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: true,
+    });
+    activeAnimRef.current = anim;
+    anim.start(() => {
+      if (activeAnimRef.current === anim) {
+        activeAnimRef.current = null;
+      }
+    });
+  }, [androidTargetOffsetY, deltaY, isAndroid, isPlayerRoute, opacity, translateY]);
+
+  if (isDesktop) {
+    return null;
+  }
+
+  if (isAndroid) {
+    return (
+      <AndroidMiniPlayerShell
+        bottom={miniPlayerBottom}
+        hidden={isPlayerRoute}
+      />
+    );
+  }
+
+  return (
+    <MiniPlayerAnimatedShell
+      bottom={isPlayerRoute ? -360 : detailBottom}
+      hidden={isPlayerRoute}
+      translateY={translateY}
+      opacity={opacity}
+    />
+  );
+}
+
 function RootNavigator(): React.ReactElement {
   const { colors } = useTheme();
+  const { isDesktop } = useResponsive();
+  const playerDismissAnimation = useSettingsStore((s) => s.playerDismissAnimation);
+  const isMobileNative = Platform.OS === 'android' || Platform.OS === 'ios';
+  const useAuraPlayerDismiss =
+    isMobileNative && !isDesktop && playerDismissAnimation === 'aura';
   useEffect(() => {
     setPlaybackFailureHandler((track) => {
       Alert.alert(
@@ -24,6 +226,7 @@ function RootNavigator(): React.ReactElement {
         `未找到「${track.meta.title}」的可用音源，已保持当前播放状态。`,
       );
     });
+    void hydrateDownloads();
     const stopSync = startAutoSyncLifecycle();
     const stopAndroidMedia = startAndroidMediaSessionLifecycle();
     const stopIOSLiveActivity = startIOSLiveActivityLifecycle();
@@ -37,37 +240,66 @@ function RootNavigator(): React.ReactElement {
     };
   }, []);
   return (
-    <Stack
-      screenOptions={{
-        headerShown: false,
-        contentStyle: { backgroundColor: colors.bgGrouped },
-      }}
-    >
-      <Stack.Screen name="(tabs)" />
-      <Stack.Screen
-        name="search"
-        options={{
-          animation: 'fade_from_bottom',
+    <View style={styles.root}>
+      <Stack
+        screenOptions={{
           headerShown: false,
+          contentStyle: { backgroundColor: colors.bgGrouped },
         }}
-      />
-      <Stack.Screen
-        name="collection"
-        options={{
-          headerShown: false,
-        }}
-      />
-      <Stack.Screen
-        name="player"
-        options={{
-          presentation: 'fullScreenModal',
-          animation: 'slide_from_bottom',
-          headerShown: false,
-        }}
-      />
-    </Stack>
+      >
+        <Stack.Screen name="(tabs)" />
+        <Stack.Screen
+          name="search"
+          options={{
+            animation: 'fade_from_bottom',
+            headerShown: false,
+          }}
+        />
+        <Stack.Screen
+          name="collection"
+          options={{
+            presentation: 'card',
+            animation: 'ios_from_right',
+            headerShown: false,
+          }}
+        />
+        <Stack.Screen
+          name="library-detail"
+          options={{
+            animation: 'ios_from_right',
+            headerShown: false,
+          }}
+        />
+        <Stack.Screen
+          name="player"
+          options={{
+            presentation: isMobileNative && !isDesktop ? 'transparentModal' : 'fullScreenModal',
+            animation: 'slide_from_bottom',
+            contentStyle: {
+              backgroundColor:
+                isMobileNative && !isDesktop ? 'transparent' : colors.bgGrouped,
+            },
+            headerShown: false,
+          }}
+        />
+      </Stack>
+      {useAuraPlayerDismiss ? <AuraPlayerHost /> : <GlobalMobileMiniPlayer />}
+    </View>
   );
 }
+
+const styles = StyleSheet.create({
+  root: {
+    flex: 1,
+  },
+  globalMiniWrap: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    zIndex: 50,
+    elevation: 24,
+  },
+});
 
 export default function RootLayout(): React.ReactElement {
   if (Platform.OS === 'web') {

@@ -13,6 +13,11 @@ export interface GlassSurfaceProps {
   tint?: 'light' | 'dark' | 'default';
   /** Enable native real-time blur on Android (safe only for top-level floating overlays, not scrollable cards). */
   blurOnAndroid?: boolean;
+  /** Pause real-time Android blur (intensity -> 0) without unmounting the native BlurView. */
+  blurActive?: boolean;
+  /** Optional native view identifier for Android native morph anchoring. */
+  nativeID?: string;
+  collapsable?: boolean;
 }
 
 /**
@@ -26,27 +31,43 @@ export function GlassSurface({
   borderRadius = radii.lg,
   tint,
   blurOnAndroid = false,
+  blurActive = true,
+  nativeID,
+  collapsable,
 }: GlassSurfaceProps): React.ReactElement {
   const { colors, isDark } = useTheme();
   const resolvedTint = tint ?? (isDark ? 'dark' : 'light');
   const isIOS = Platform.OS === 'ios';
   const isAndroid = Platform.OS === 'android';
+  const useAndroidBlur = isAndroid && blurOnAndroid;
   const resolvedBg = isIOS
     ? isDark
       ? 'rgba(28, 28, 30, 0.28)'
       : 'rgba(255, 255, 255, 0.30)'
-    : isAndroid
-      ? blurOnAndroid
+    : useAndroidBlur
+      ? blurActive
         ? isDark
-          ? 'rgba(28, 28, 30, 0.94)'
-          : 'rgba(255, 255, 255, 0.94)'
+          ? 'rgba(28, 28, 30, 0.18)'
+          : 'rgba(255, 255, 255, 0.14)'
         : isDark
+          ? 'rgba(32, 32, 36, 0.88)'
+          : 'rgba(246, 246, 248, 0.86)'
+      : isAndroid
+        ? isDark
           ? 'rgba(28, 28, 30, 0.96)'
           : 'rgba(255, 255, 255, 0.96)'
-      : colors.glassTint;
-  const resolvedIntensity = isIOS ? Math.min(intensity, 42) : intensity;
+        : colors.glassTint;
+  const resolvedIntensity = isIOS
+    ? Math.min(intensity, 42)
+    : useAndroidBlur
+      ? blurActive
+        ? Math.min(intensity, 45)
+        : 0
+      : intensity;
   return (
     <View
+      nativeID={nativeID}
+      collapsable={collapsable}
       style={[
         styles.container,
         {
@@ -57,10 +78,12 @@ export function GlassSurface({
         style,
       ]}
     >
-      {!isAndroid ? (
+      {!isAndroid || useAndroidBlur ? (
         <BlurView
           intensity={resolvedIntensity}
+          blurReductionFactor={useAndroidBlur ? 2.5 : undefined}
           tint={resolvedTint}
+          experimentalBlurMethod={useAndroidBlur ? 'dimezisBlurView' : undefined}
           style={StyleSheet.absoluteFill}
           pointerEvents="none"
         />

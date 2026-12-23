@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  Keyboard,
   Modal,
   Platform,
   Pressable,
@@ -11,20 +12,21 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
-import { useLocalSearchParams } from 'expo-router';
-import type { SourceBinding, UnifiedTrack } from '../../src/core/models';
+import { useLocalSearchParams, useRouter } from 'expo-router';
+import type { UnifiedTrack } from '../../src/core/models';
 import type { PlaylistPlatformInput } from '../../src/core/playlist/PlaylistImporter';
 import {
   AddTracksPickerModal,
   CoverImage,
-  FeedbackPressable,
+  DownloadRow,
   GlassSurface,
   LocatePlayingButton,
-  PlayingSpectrum,
   ReorderTracksModal,
   TrackRow,
+  getDownloadRecordCovers,
+  trackFromDownloadRecord,
   type TrackPickerSource,
   useScrollLocateVisibility,
 } from '../../src/components';
@@ -42,7 +44,6 @@ import {
   needsCoverEnrichment,
 } from '../../src/services/coverEnrichService';
 import { isUnreliableCoverUrl } from '../../src/utils/coverUrl';
-import { resolveWebDownloadUri } from '../../src/platform/webDownloadStore';
 
 const IMPORT_PLATFORMS: Array<{ key: PlaylistPlatformInput; label: string }> = [
   { key: 'auto', label: '自动识别' },
@@ -61,40 +62,8 @@ const SECTIONS: Array<{ key: SectionKey; label: string }> = [
   { key: 'recent', label: '最近播放' },
 ];
 
-function trackFromDownloadRecord(
-  record: {
-    canonicalKey: string;
-    title: string;
-    artists: string[];
-    album?: string;
-    durationMs: number;
-    providerId: string;
-    sourceTrackId: string;
-    quality: UnifiedTrack['primaryBinding']['quality'];
-    coverUrl?: string;
-  },
-  resolvedCoverUrl?: string,
-): UnifiedTrack {
-  const binding: SourceBinding = {
-    providerId: record.providerId,
-    sourceTrackId: record.sourceTrackId,
-    quality: record.quality,
-  };
-  return {
-    canonicalKey: record.canonicalKey,
-    meta: {
-      title: record.title,
-      artists: record.artists,
-      album: record.album,
-      coverUrl: resolvedCoverUrl ?? record.coverUrl,
-      durationMs: record.durationMs,
-    },
-    primaryBinding: binding,
-    bindings: [binding],
-  };
-}
-
 export default function LibraryScreen(): React.ReactElement {
+  const router = useRouter();
   const params = useLocalSearchParams<{
     action?: string;
     section?: string;
@@ -122,12 +91,12 @@ export default function LibraryScreen(): React.ReactElement {
   const reorderFavorite = useLibraryStore((s) => s.reorderFavorite);
   const reorderPlaylistTrack = useLibraryStore((s) => s.reorderPlaylistTrack);
   const downloadRecords = useDownloadStore((s) => s.records);
-  const currentTrack = usePlayerStore((s) => s.currentTrack);
-  const isPlaying = usePlayerStore((s) => s.isPlaying);
-
   const [section, setSection] = useState<SectionKey>('all');
-  const [offlineOnly, setOfflineOnly] = useState(false);
   const [libraryQuery, setLibraryQuery] = useState('');
+  const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
+  const trackPlayerState = isDesktop || libraryQuery.trim().length > 0;
+  const currentTrack = usePlayerStore((s) => (trackPlayerState ? s.currentTrack : null));
+  const isPlaying = usePlayerStore((s) => (trackPlayerState ? s.isPlaying : false));
   const [reorderTarget, setReorderTarget] = useState<
     { kind: 'favorites' } | { kind: 'playlist'; id: string } | null
   >(null);
@@ -179,22 +148,20 @@ export default function LibraryScreen(): React.ReactElement {
     return map;
   }, [favorites, playlists, recentTracks]);
 
-  const getDownloadCovers = (record: (typeof downloadRecords)[number]): string[] => {
-    const out: string[] = [];
-    if (record.coverUri) {
-      const local =
-        Platform.OS === 'web'
-          ? resolveWebDownloadUri(record.coverUri)
-          : record.coverUri;
-      if (local && /^(https?:|file:|blob:|data:)/i.test(local)) {
-        out.push(local);
-      }
-    }
-    const remote = record.coverUrl?.trim();
-    if (remote && !out.includes(remote)) out.push(remote);
-    const fromLib = libraryCoverMap.get(record.canonicalKey);
-    if (fromLib && !out.includes(fromLib)) out.push(fromLib);
-    return out;
+  const getDownloadCovers = (record: (typeof downloadRecords)[number]): string[] =>
+    getDownloadRecordCovers(record, libraryCoverMap);
+
+  const openLibraryDetail = (
+    kind: 'favorites' | 'playlist' | 'downloads' | 'recent',
+    playlistId?: string,
+  ) => {
+    router.push({
+      pathname: '/library-detail',
+      params: {
+        kind,
+        ...(playlistId ? { playlistId } : {}),
+      },
+    });
   };
 
   const favVisibleLimit = visibleLimits['favorites'] ?? 30;
@@ -347,11 +314,8 @@ export default function LibraryScreen(): React.ReactElement {
     return haystack.includes(normalizedQuery);
   };
 
-  const isOfflineReady = (track: UnifiedTrack) => downloadedKeys.has(track.canonicalKey);
   const filterTracks = (tracks: UnifiedTrack[]) =>
-    tracks.filter(
-      (track) => (!offlineOnly || isOfflineReady(track)) && matchesTrackQuery(track),
-    );
+    tracks.filter((track) => matchesTrackQuery(track));
 
   const visibleFavorites = filterTracks(favorites);
   const visibleRecent = filterTracks(recentTracks);
@@ -386,8 +350,12 @@ export default function LibraryScreen(): React.ReactElement {
       setImportModalVisible(false);
       setImportInput('');
       setImportCustomName('');
-      setSection('playlists');
-      setExpandedPlaylistId(playlist.id);
+      if (isDesktop) {
+        setSection('playlists');
+        setExpandedPlaylistId(playlist.id);
+      } else {
+        openLibraryDetail('playlist', playlist.id);
+      }
       Alert.alert('导入成功', `已导入歌单「${playlist.name}」，共 ${playlist.tracks.length} 首歌曲`);
     } catch (err) {
       setImportError(err instanceof Error ? err.message : '导入失败，请检查链接或歌单公开权限');
@@ -415,7 +383,11 @@ export default function LibraryScreen(): React.ReactElement {
     if (!name) return;
     if (playlistModalMode === 'create') {
       const playlist = createPlaylist(name);
-      setExpandedPlaylistId(playlist.id);
+      if (isDesktop) {
+        setExpandedPlaylistId(playlist.id);
+      } else {
+        openLibraryDetail('playlist', playlist.id);
+      }
     } else if (playlistModalTargetId) {
       renamePlaylist(playlistModalTargetId, name);
     }
@@ -495,9 +467,7 @@ export default function LibraryScreen(): React.ReactElement {
       const nameMatches =
         isSearchingLibrary && playlist.name.toLowerCase().includes(normalizedQuery);
       const tracks = nameMatches
-        ? offlineOnly
-          ? playlist.tracks.filter(isOfflineReady)
-          : playlist.tracks
+        ? playlist.tracks
         : filterTracks(playlist.tracks);
       return {
         ...playlist,
@@ -508,21 +478,32 @@ export default function LibraryScreen(): React.ReactElement {
     .filter((playlist) =>
       isSearchingLibrary
         ? playlist._nameMatches || playlist.tracks.length > 0
-        : offlineOnly
-          ? playlist.tracks.length > 0
-          : true,
+        : true,
     );
 
+  const useMobileDirectory = !isDesktop && !isSearchingLibrary;
+  const activeDownloadCount = useMemo(
+    () =>
+      downloadRecords.filter(
+        (r) => r.status === 'downloading' || r.status === 'queued',
+      ).length,
+    [downloadRecords],
+  );
+
   const showFavorites =
+    !useMobileDirectory &&
     (section === 'all' || section === 'favorites') &&
     (!isSearchingLibrary || visibleFavorites.length > 0);
   const showPlaylists =
+    !useMobileDirectory &&
     (section === 'all' || section === 'playlists') &&
     (!isSearchingLibrary || visiblePlaylists.length > 0);
   const showDownloads =
+    !useMobileDirectory &&
     (section === 'all' || section === 'downloads') &&
     (!isSearchingLibrary || visibleDownloads.length > 0);
   const showRecent =
+    !useMobileDirectory &&
     (section === 'all' || section === 'recent') &&
     (!isSearchingLibrary || visibleRecent.length > 0);
 
@@ -732,12 +713,13 @@ export default function LibraryScreen(): React.ReactElement {
   };
 
   return (
-    <SafeAreaView style={[styles.safe, { backgroundColor: colors.bgGrouped }]} edges={['top']}>
+    <View style={[styles.safe, { backgroundColor: colors.bgGrouped, paddingTop: insets.top }]}>
       <ScrollView
         ref={scrollRef}
         onScroll={notifyScroll}
         onScrollBeginDrag={notifyScroll}
         scrollEventThrottle={100}
+        keyboardShouldPersistTaps="handled"
         contentContainerStyle={[
           styles.content,
           isDesktop && {
@@ -750,110 +732,159 @@ export default function LibraryScreen(): React.ReactElement {
         showsVerticalScrollIndicator={false}
       >
         <View style={[styles.pageWrap, isDesktop && { width: innerDesktopWidth }]}>
-        <View style={[styles.titleRow, isDesktop && styles.titleRowDesktop]}>
-          <Text
-            allowFontScaling
-            accessibilityRole="header"
-            style={[styles.largeTitle, { color: colors.label }]}
-          >
-            音乐库
-          </Text>
-          <View style={styles.titleActions}>
-            {isDesktop ? (
-              <>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="导入歌单"
-                  onPress={() => {
-                    setImportError(null);
-                    setImportModalVisible(true);
-                  }}
-                  style={[styles.offlineChip, { backgroundColor: colors.fillSecondary }]}
-                >
-                  <Ionicons name="cloud-download-outline" size={15} color={colors.accentText} />
-                  <Text allowFontScaling style={[styles.offlineChipText, { color: colors.label }]}>
-                    导入歌单
-                  </Text>
-                </Pressable>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="新建歌单"
-                  onPress={() => {
-                    setPlaylistModalMode('create');
-                    setPlaylistModalTargetId(null);
-                    setPlaylistName('');
-                    setPlaylistModalVisible(true);
-                  }}
-                  style={[styles.offlineChip, { backgroundColor: colors.fillSecondary }]}
-                >
-                  <Ionicons name="add" size={16} color={colors.accentText} />
-                  <Text allowFontScaling style={[styles.offlineChipText, { color: colors.label }]}>
-                    新建歌单
-                  </Text>
-                </Pressable>
-              </>
-            ) : null}
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="仅显示离线歌曲"
-              onPress={() => setOfflineOnly((v) => !v)}
-              style={[
-                styles.offlineChip,
-                {
-                  backgroundColor: offlineOnly ? colors.accentFill : colors.fillSecondary,
-                },
-              ]}
-            >
-              <Ionicons
-                name="cloud-offline-outline"
-                size={15}
-                color={offlineOnly ? colors.onAccent : colors.label}
-              />
-              <Text
-                allowFontScaling
-                style={[
-                  styles.offlineChipText,
-                  { color: offlineOnly ? colors.onAccent : colors.label },
-                ]}
-              >
-                仅离线
-              </Text>
-            </Pressable>
-          </View>
-        </View>
-
         <View
           style={[
-            styles.librarySearchBar,
-            { backgroundColor: colors.bgCell, borderColor: colors.separator },
+            styles.titleRow,
+            !isDesktop && styles.titleRowMobile,
+            isDesktop && styles.titleRowDesktop,
           ]}
         >
-          <Ionicons name="search" size={17} color={colors.label3} />
-          <TextInput
-            value={libraryQuery}
-            onChangeText={setLibraryQuery}
-            placeholder="搜索音乐库（歌名、歌手、专辑、歌单）"
-            placeholderTextColor={colors.label3}
-            returnKeyType="search"
-            clearButtonMode="never"
-            style={[
-              styles.librarySearchInput,
-              { color: colors.label },
-              Platform.OS === 'web' ? ({ outlineStyle: 'none' } as never) : null,
-            ]}
-          />
-          {isSearchingLibrary ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="清空音乐库搜索"
-              hitSlop={8}
-              onPress={() => setLibraryQuery('')}
-              style={styles.librarySearchClear}
-            >
-              <Ionicons name="close-circle" size={18} color={colors.label3} />
-            </Pressable>
-          ) : null}
+          {!isDesktop && (mobileSearchOpen || isSearchingLibrary) ? (
+            <View style={[styles.librarySearchRow, styles.mobileInlineSearchRow]}>
+              <View
+                style={[
+                  styles.librarySearchBar,
+                  styles.mobileInlineSearchBar,
+                  { backgroundColor: colors.bgCell, borderColor: colors.separator },
+                ]}
+              >
+                <Ionicons name="search" size={17} color={colors.label3} />
+                <TextInput
+                  value={libraryQuery}
+                  onChangeText={setLibraryQuery}
+                  placeholder="搜索歌名、歌手、专辑或歌单"
+                  placeholderTextColor={colors.label3}
+                  returnKeyType="search"
+                  autoFocus={mobileSearchOpen}
+                  clearButtonMode="never"
+                  style={[
+                    styles.librarySearchInput,
+                    { color: colors.label },
+                    Platform.OS === 'web' ? ({ outlineStyle: 'none' } as never) : null,
+                  ]}
+                />
+                {isSearchingLibrary ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="清空音乐库搜索"
+                    hitSlop={8}
+                    onPress={() => setLibraryQuery('')}
+                    style={styles.librarySearchClear}
+                  >
+                    <Ionicons name="close-circle" size={18} color={colors.label3} />
+                  </Pressable>
+                ) : null}
+              </View>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="取消搜索"
+                hitSlop={8}
+                onPress={() => {
+                  Keyboard.dismiss();
+                  setLibraryQuery('');
+                  setMobileSearchOpen(false);
+                }}
+                style={styles.mobileSearchCancelBtn}
+              >
+                <Text allowFontScaling style={[styles.mobileSearchCancelText, { color: colors.accentText }]}>
+                  取消
+                </Text>
+              </Pressable>
+            </View>
+          ) : (
+            <>
+              <Text
+                allowFontScaling
+                accessibilityRole="header"
+                style={[styles.largeTitle, { color: colors.label }]}
+              >
+                音乐库
+              </Text>
+              <View style={styles.titleActions}>
+                {isDesktop ? (
+                  <>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="导入歌单"
+                      onPress={() => {
+                        setImportError(null);
+                        setImportModalVisible(true);
+                      }}
+                      style={[styles.offlineChip, { backgroundColor: colors.fillSecondary }]}
+                    >
+                      <Ionicons name="cloud-download-outline" size={15} color={colors.accentText} />
+                      <Text allowFontScaling style={[styles.offlineChipText, { color: colors.label }]}>
+                        导入歌单
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="新建歌单"
+                      onPress={() => {
+                        setPlaylistModalMode('create');
+                        setPlaylistModalTargetId(null);
+                        setPlaylistName('');
+                        setPlaylistModalVisible(true);
+                      }}
+                      style={[styles.offlineChip, { backgroundColor: colors.fillSecondary }]}
+                    >
+                      <Ionicons name="add" size={16} color={colors.accentText} />
+                      <Text allowFontScaling style={[styles.offlineChipText, { color: colors.label }]}>
+                        新建歌单
+                      </Text>
+                    </Pressable>
+                  </>
+                ) : (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="搜索音乐库"
+                    onPress={() => setMobileSearchOpen(true)}
+                    style={styles.iconButton}
+                  >
+                    <Ionicons name="search" size={23} color={colors.label} />
+                  </Pressable>
+                )}
+              </View>
+            </>
+          )}
         </View>
+
+        {isDesktop ? (
+          <View style={styles.librarySearchRow}>
+            <View
+              style={[
+                styles.librarySearchBar,
+                { backgroundColor: colors.bgCell, borderColor: colors.separator },
+              ]}
+            >
+              <Ionicons name="search" size={17} color={colors.label3} />
+              <TextInput
+                value={libraryQuery}
+                onChangeText={setLibraryQuery}
+                placeholder="搜索歌名、歌手、专辑或歌单"
+                placeholderTextColor={colors.label3}
+                returnKeyType="search"
+                clearButtonMode="never"
+                style={[
+                  styles.librarySearchInput,
+                  { color: colors.label },
+                  Platform.OS === 'web' ? ({ outlineStyle: 'none' } as never) : null,
+                ]}
+              />
+              {isSearchingLibrary ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="清空音乐库搜索"
+                  hitSlop={8}
+                  onPress={() => setLibraryQuery('')}
+                  style={styles.librarySearchClear}
+                >
+                  <Ionicons name="close-circle" size={18} color={colors.label3} />
+                </Pressable>
+              ) : null}
+            </View>
+          </View>
+        ) : null}
 
         {isSearchingLibrary && hasAnySearchMatch ? (
           <Text allowFontScaling style={[styles.searchSummaryText, { color: colors.label2 }]}>
@@ -954,6 +985,267 @@ export default function LibraryScreen(): React.ReactElement {
           </View>
         ) : null}
 
+        {useMobileDirectory ? (
+          <View style={styles.mobileDirRoot}>
+            {/* Featured Entry: Favorites */}
+            <View
+              style={[
+                styles.mobileFavCard,
+                { backgroundColor: colors.bgCell, borderColor: colors.separator },
+              ]}
+            >
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`我喜欢的音乐，${visibleFavorites.length} 首`}
+                onPress={() => openLibraryDetail('favorites')}
+                style={({ pressed }) => [
+                  styles.mobileFavMain,
+                  pressed ? styles.mobileRowPressed : null,
+                ]}
+              >
+                <CoverImage
+                  uri={favoritesCoverUrl ?? favoritesCoverCandidates[0]}
+                  fallbackUris={favoritesCoverCandidates}
+                  style={styles.mobileFavCover}
+                  fallbackStyle={styles.mobileFavCover}
+                  fallbackIcon="heart"
+                  fallbackIconSize={24}
+                  fallbackIconColor={colors.accentFill}
+                />
+                <View style={styles.mobileDirText}>
+                  <Text
+                    allowFontScaling
+                    numberOfLines={1}
+                    style={[styles.mobileFavTitle, { color: colors.label }]}
+                  >
+                    我喜欢的音乐
+                  </Text>
+                  <Text
+                    allowFontScaling
+                    numberOfLines={1}
+                    style={[styles.mobileDirSub, { color: colors.label2 }]}
+                  >
+                    {visibleFavorites.length} 首歌曲
+                  </Text>
+                </View>
+                {visibleFavorites.length > 0 ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="播放我喜欢的音乐"
+                    hitSlop={6}
+                    onPress={(e) => {
+                      e.stopPropagation();
+                      playTrack(visibleFavorites[0], visibleFavorites);
+                    }}
+                    style={[
+                      styles.mobileQuickPlayBtn,
+                      { backgroundColor: colors.accentFill },
+                    ]}
+                  >
+                    <Ionicons
+                      name="play"
+                      size={15}
+                      color={colors.onAccent}
+                      style={styles.mobileQuickPlayIcon}
+                    />
+                  </Pressable>
+                ) : null}
+              </Pressable>
+            </View>
+
+            {/* Quick 2-Column Entries: Downloads & Recent */}
+            <View style={styles.mobileQuickGrid}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`本地下载，${downloadedKeys.size} 首已离线`}
+                onPress={() => openLibraryDetail('downloads')}
+                style={({ pressed }) => [
+                  styles.mobileQuickCard,
+                  { backgroundColor: colors.bgCell, borderColor: colors.separator },
+                  pressed ? styles.mobileRowPressed : null,
+                ]}
+              >
+                <CoverImage
+                  uri={downloadCoverCandidates[0]}
+                  fallbackUris={downloadCoverCandidates.slice(1)}
+                  style={styles.mobileQuickCover}
+                  fallbackStyle={styles.mobileQuickCover}
+                  fallbackIcon="download-outline"
+                  fallbackIconSize={20}
+                  fallbackIconColor={colors.accentText}
+                />
+                <View style={styles.mobileQuickText}>
+                  <Text
+                    allowFontScaling
+                    numberOfLines={1}
+                    style={[styles.mobileQuickTitle, { color: colors.label }]}
+                  >
+                    本地下载
+                  </Text>
+                  <Text
+                    allowFontScaling
+                    numberOfLines={1}
+                    style={[
+                      styles.mobileDirSub,
+                      { color: activeDownloadCount > 0 ? colors.accentText : colors.label2 },
+                    ]}
+                  >
+                    {activeDownloadCount > 0
+                      ? `下载中 ${activeDownloadCount} 首`
+                      : `${downloadedKeys.size} 首离线`}
+                  </Text>
+                </View>
+              </Pressable>
+
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`最近播放，${visibleRecent.length} 首`}
+                onPress={() => openLibraryDetail('recent')}
+                style={({ pressed }) => [
+                  styles.mobileQuickCard,
+                  { backgroundColor: colors.bgCell, borderColor: colors.separator },
+                  pressed ? styles.mobileRowPressed : null,
+                ]}
+              >
+                <CoverImage
+                  uri={recentCoverCandidates[0]}
+                  fallbackUris={recentCoverCandidates.slice(1)}
+                  style={styles.mobileQuickCover}
+                  fallbackStyle={styles.mobileQuickCover}
+                  fallbackIcon="time-outline"
+                  fallbackIconSize={20}
+                  fallbackIconColor={colors.accentText}
+                />
+                <View style={styles.mobileQuickText}>
+                  <Text
+                    allowFontScaling
+                    numberOfLines={1}
+                    style={[styles.mobileQuickTitle, { color: colors.label }]}
+                  >
+                    最近播放
+                  </Text>
+                  <Text
+                    allowFontScaling
+                    numberOfLines={1}
+                    style={[styles.mobileDirSub, { color: colors.label2 }]}
+                  >
+                    {visibleRecent.length} 首记录
+                  </Text>
+                </View>
+              </Pressable>
+            </View>
+
+            {/* Playlists Directory Section */}
+            <View style={styles.section}>
+              <View style={styles.sectionHeader}>
+                <View style={styles.mobileSectionTitleRow}>
+                  <Text allowFontScaling style={[styles.sectionTitle, { color: colors.label }]}>
+                    我的歌单
+                  </Text>
+                  <Text allowFontScaling style={[styles.sectionCount, { color: colors.label2 }]}>
+                    {visiblePlaylists.length}
+                  </Text>
+                </View>
+                <View style={styles.sectionHeaderActions}>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="导入外部歌单"
+                    onPress={openImportModal}
+                    style={styles.headerAction}
+                  >
+                    <Ionicons name="cloud-download-outline" size={18} color={colors.accentText} />
+                    <Text allowFontScaling style={[styles.headerActionText, { color: colors.accentText }]}>
+                      导入
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="新建歌单"
+                    onPress={openCreatePlaylist}
+                    style={styles.headerAction}
+                  >
+                    <Ionicons name="add-circle-outline" size={18} color={colors.accentText} />
+                    <Text allowFontScaling style={[styles.headerActionText, { color: colors.accentText }]}>
+                      新建
+                    </Text>
+                  </Pressable>
+                </View>
+              </View>
+
+              {visiblePlaylists.length === 0 ? (
+                <GlassSurface style={styles.emptyCard} borderRadius={radii.lg}>
+                  <Ionicons name="albums-outline" size={24} color={colors.label2} />
+                  <Text allowFontScaling style={[styles.emptyText, { color: colors.label2 }]}>
+                    还没有歌单，可点击「导入」同步网易云 / QQ音乐歌单，或点击「新建」
+                  </Text>
+                </GlassSurface>
+              ) : (
+                <View
+                  style={[
+                    styles.listCard,
+                    { backgroundColor: colors.bgCell, borderColor: colors.separator },
+                  ]}
+                >
+                  {visiblePlaylists.map((playlist, idx) => {
+                    const trackCovers = collectTrackCovers(playlist.tracks);
+                    const displayCover = playlist.coverUrl ?? trackCovers[0];
+                    const isLast = idx === visiblePlaylists.length - 1;
+                    return (
+                      <View
+                        key={playlist.id}
+                        style={[
+                          styles.mobilePlaylistRow,
+                          !isLast
+                            ? {
+                                borderBottomWidth: StyleSheet.hairlineWidth,
+                                borderBottomColor: colors.separator,
+                              }
+                            : null,
+                        ]}
+                      >
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={`打开歌单 ${playlist.name}，${playlist.tracks.length} 首`}
+                          onPress={() => openLibraryDetail('playlist', playlist.id)}
+                          style={({ pressed }) => [
+                            styles.mobilePlaylistMain,
+                            pressed ? styles.mobileRowPressed : null,
+                          ]}
+                        >
+                          <CoverImage
+                            uri={displayCover}
+                            fallbackUris={trackCovers}
+                            style={styles.mobilePlaylistCover}
+                            fallbackStyle={styles.mobilePlaylistCover}
+                            fallbackIcon="albums-outline"
+                            fallbackIconSize={22}
+                            fallbackIconColor={colors.accentText}
+                          />
+                          <View style={styles.mobileDirText}>
+                            <Text
+                              allowFontScaling
+                              numberOfLines={1}
+                              style={[styles.mobilePlaylistName, { color: colors.label }]}
+                            >
+                              {playlist.name}
+                            </Text>
+                            <Text
+                              allowFontScaling
+                              numberOfLines={1}
+                              style={[styles.mobileDirSub, { color: colors.label2 }]}
+                            >
+                              {playlist.tracks.length} 首歌曲
+                            </Text>
+                          </View>
+                        </Pressable>
+                      </View>
+                    );
+                  })}
+                </View>
+              )}
+            </View>
+          </View>
+        ) : (
         <ScrollView
           horizontal
           showsHorizontalScrollIndicator={false}
@@ -988,6 +1280,7 @@ export default function LibraryScreen(): React.ReactElement {
             );
           })}
         </ScrollView>
+        )}
 
         {isSearchingLibrary && !hasAnySearchMatch ? (
           <GlassSurface style={styles.emptyCard} borderRadius={radii.lg}>
@@ -1026,7 +1319,7 @@ export default function LibraryScreen(): React.ReactElement {
               <GlassSurface style={styles.emptyCard} borderRadius={radii.lg}>
                 <Ionicons name="heart-outline" size={24} color={colors.label2} />
                 <Text allowFontScaling style={[styles.emptyText, { color: colors.label2 }]}>
-                  {offlineOnly ? '暂无已离线下载的喜欢歌曲' : '还没有喜欢的歌曲，去发现页或歌单点亮红心吧'}
+                  还没有喜欢的歌曲，去发现页或歌单点亮红心吧
                 </Text>
               </GlassSurface>
             ) : (
@@ -1111,7 +1404,7 @@ export default function LibraryScreen(): React.ReactElement {
                               播放全部
                             </Text>
                           </Pressable>
-                          {!isSearchingLibrary && !offlineOnly && visibleFavorites.length > 1 ? (
+                          {!isSearchingLibrary && visibleFavorites.length > 1 ? (
                             <Pressable
                               accessibilityRole="button"
                               accessibilityLabel="调节顺序"
@@ -1283,7 +1576,7 @@ export default function LibraryScreen(): React.ReactElement {
                                 播放全部
                               </Text>
                             </Pressable>
-                            {!isSearchingLibrary && !offlineOnly && playlist.tracks.length > 1 ? (
+                            {!isSearchingLibrary && playlist.tracks.length > 1 ? (
                               <Pressable
                                 accessibilityRole="button"
                                 accessibilityLabel={`调节 ${playlist.name} 顺序`}
@@ -1390,114 +1683,34 @@ export default function LibraryScreen(): React.ReactElement {
               </GlassSurface>
             ) : (
               <View style={[styles.listCard, { backgroundColor: colors.bgCell, borderColor: colors.separator }]}>
-                {visibleDownloads.map((record) => {
-                  const completed = record.status === 'completed';
-                  const failed = record.status === 'failed';
-                  const active = record.status === 'downloading' || record.status === 'queued';
-                  const statusText = completed
-                    ? `已完成 · ${record.quality === 'unknown' ? '自动' : record.quality.toUpperCase()}`
-                    : failed
-                      ? `下载失败${record.error ? `：${record.error}` : ''}`
-                      : active
-                        ? `下载中 ${Math.round(record.progress * 100)}%`
-                        : record.status === 'cancelled'
-                          ? '已取消'
-                          : '排队中';
-                  const recordCovers = getDownloadCovers(record);
-                  return (
-                    <View
-                      key={record.canonicalKey}
-                      style={[styles.downloadRow, { borderBottomColor: colors.separator }]}
-                    >
-                      <FeedbackPressable
-                        accessibilityRole="button"
-                        accessibilityLabel={`播放 ${record.title}`}
-                        onPress={() => {
-                          if (completed) {
-                            playTrack(
-                              trackFromDownloadRecord(
-                                record,
-                                record.coverUrl ?? libraryCoverMap.get(record.canonicalKey),
-                              ),
-                            );
-                          }
-                        }}
-                        style={styles.downloadMain}
-                      >
-                        <View style={[styles.downloadCover, { backgroundColor: colors.fillSecondary }]}>
-                          <CoverImage
-                            uri={recordCovers[0]}
-                            fallbackUris={recordCovers.slice(1)}
-                            style={styles.downloadCoverImg}
-                            fallbackIcon="musical-note"
-                            fallbackIconSize={20}
-                            fallbackIconColor={colors.label2}
-                          />
-                          {currentTrack?.canonicalKey === record.canonicalKey ? (
-                            <PlayingSpectrum playing={isPlaying} borderRadius={radii.sm} />
-                          ) : null}
-                        </View>
-                        <View style={styles.downloadText}>
-                          <Text
-                            allowFontScaling
-                            numberOfLines={1}
-                            style={[
-                              styles.downloadTitle,
-                              {
-                                color:
-                                  currentTrack?.canonicalKey === record.canonicalKey
-                                    ? colors.accentText
-                                    : colors.label,
-                              },
-                            ]}
-                          >
-                            {record.title}
-                          </Text>
-                          <Text
-                            allowFontScaling
-                            numberOfLines={1}
-                            style={[styles.downloadMeta, { color: failed ? colors.danger : colors.label2 }]}
-                          >
-                            {record.artists.join(' / ')} · {statusText}
-                          </Text>
-                          {active ? (
-                            <View style={[styles.progressTrack, { backgroundColor: colors.separator }]}>
-                              <View
-                                style={[
-                                  styles.progressFill,
-                                  {
-                                    backgroundColor: colors.accentFill,
-                                    width: `${Math.round(record.progress * 100)}%` as `${number}%`,
-                                  },
-                                ]}
-                              />
-                            </View>
-                          ) : null}
-                        </View>
-                      </FeedbackPressable>
-                      <View style={styles.downloadActions}>
-                        {failed ? (
-                          <Pressable
-                            accessibilityRole="button"
-                            accessibilityLabel="重试下载"
-                            onPress={() => void getDownloadManager().retry(record.canonicalKey)}
-                            style={styles.iconButton}
-                          >
-                            <Ionicons name="refresh-outline" size={20} color={colors.accentText} />
-                          </Pressable>
-                        ) : null}
-                        <Pressable
-                          accessibilityRole="button"
-                          accessibilityLabel="删除下载"
-                          onPress={() => void getDownloadManager().deleteDownload(record.canonicalKey)}
-                          style={styles.iconButton}
-                        >
-                          <Ionicons name="trash-outline" size={20} color={colors.label2} />
-                        </Pressable>
-                      </View>
-                    </View>
-                  );
-                })}
+                {visibleDownloads.map((record) => (
+                  <DownloadRow
+                    key={record.canonicalKey}
+                    record={record}
+                    covers={getDownloadCovers(record)}
+                    isCurrent={currentTrack?.canonicalKey === record.canonicalKey}
+                    isPlaying={isPlaying}
+                    onPress={() => {
+                      const completedQueue = visibleDownloads
+                        .filter((item) => item.status === 'completed')
+                        .map((item) =>
+                          trackFromDownloadRecord(
+                            item,
+                            item.coverUrl ?? libraryCoverMap.get(item.canonicalKey),
+                          ),
+                        );
+                      const target =
+                        completedQueue.find((t) => t.canonicalKey === record.canonicalKey) ??
+                        trackFromDownloadRecord(
+                          record,
+                          record.coverUrl ?? libraryCoverMap.get(record.canonicalKey),
+                        );
+                      playTrack(target, completedQueue.length > 0 ? completedQueue : [target]);
+                    }}
+                    onRetry={() => void getDownloadManager().retry(record.canonicalKey)}
+                    onDelete={() => void getDownloadManager().deleteDownload(record.canonicalKey)}
+                  />
+                ))}
               </View>
             )}
           </View>
@@ -1522,7 +1735,7 @@ export default function LibraryScreen(): React.ReactElement {
               <GlassSurface style={styles.emptyCard} borderRadius={radii.lg}>
                 <Ionicons name="time-outline" size={24} color={colors.label2} />
                 <Text allowFontScaling style={[styles.emptyText, { color: colors.label2 }]}>
-                  {offlineOnly ? '暂无已离线下载的最近播放' : '还没有播放记录'}
+                  还没有播放记录
                 </Text>
               </GlassSurface>
             ) : (
@@ -1580,8 +1793,9 @@ export default function LibraryScreen(): React.ReactElement {
         </View>
       </ScrollView>
 
+      {coverPickerMeta !== null ? (
       <Modal
-        visible={coverPickerMeta !== null}
+        visible
         transparent
         statusBarTranslucent
         animationType="fade"
@@ -1701,10 +1915,12 @@ export default function LibraryScreen(): React.ReactElement {
           </View>
         </View>
       </Modal>
+      ) : null}
 
 
+      {importModalVisible ? (
       <Modal
-        visible={importModalVisible}
+        visible
         transparent
         statusBarTranslucent
         animationType="fade"
@@ -1830,10 +2046,12 @@ export default function LibraryScreen(): React.ReactElement {
           </View>
         </View>
       </Modal>
+      ) : null}
 
 
+      {playlistModalVisible ? (
       <Modal
-        visible={playlistModalVisible}
+        visible
         transparent
         statusBarTranslucent
         animationType="fade"
@@ -1894,6 +2112,7 @@ export default function LibraryScreen(): React.ReactElement {
           </View>
         </View>
       </Modal>
+      ) : null}
 
       {(() => {
         if (!actionSheetTarget) return null;
@@ -2093,7 +2312,7 @@ export default function LibraryScreen(): React.ReactElement {
         );
       })()}
       <LocatePlayingButton
-        visible={Boolean(currentTrackLocation) && locateVisible}
+        visible={!useMobileDirectory && Boolean(currentTrackLocation) && locateVisible}
         onPress={handleLocateCurrentTrack}
         bottomOffset={isDesktop ? 28 : miniPlayerBottom + 92}
         rightOffset={isDesktop ? 28 : 18}
@@ -2138,7 +2357,7 @@ export default function LibraryScreen(): React.ReactElement {
           />
         );
       })()}
-    </SafeAreaView>
+    </View>
   );
 }
 
@@ -2153,7 +2372,16 @@ const styles = StyleSheet.create({
     width: '100%',
     gap: spacing.md,
   },
+  librarySearchRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  mobileInlineSearchRow: {
+    flex: 1,
+  },
   librarySearchBar: {
+    flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
@@ -2161,6 +2389,18 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
     paddingHorizontal: spacing.md,
     minHeight: 42,
+  },
+  mobileInlineSearchBar: {
+    height: 40,
+    minHeight: 40,
+  },
+  mobileSearchCancelBtn: {
+    paddingHorizontal: spacing.xs,
+    paddingVertical: spacing.sm,
+  },
+  mobileSearchCancelText: {
+    ...typeScale.subhead,
+    fontWeight: '600',
   },
   librarySearchInput: {
     flex: 1,
@@ -2203,6 +2443,9 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     paddingTop: spacing.sm,
+  },
+  titleRowMobile: {
+    height: 52,
   },
   titleRowDesktop: {
     paddingTop: 0,
@@ -2468,9 +2711,10 @@ const styles = StyleSheet.create({
     ...typeScale.footnote,
   },
   downloadRow: {
+    position: 'relative',
+    overflow: 'hidden',
     flexDirection: 'row',
     alignItems: 'center',
-    paddingLeft: spacing.md,
     paddingRight: spacing.xs,
     borderBottomWidth: StyleSheet.hairlineWidth,
     minHeight: 68,
@@ -2480,8 +2724,9 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.md,
+    paddingLeft: spacing.md,
     paddingVertical: spacing.sm,
-    minHeight: 56,
+    minHeight: 68,
   },
   downloadCover: {
     position: 'relative',
@@ -2674,5 +2919,109 @@ const styles = StyleSheet.create({
   },
   sheetRowText: {
     ...typeScale.body,
+  },
+  mobileDirRoot: {
+    gap: spacing.md,
+  },
+  mobileFavCard: {
+    borderRadius: radii.lg,
+    borderWidth: StyleSheet.hairlineWidth,
+    overflow: 'hidden',
+  },
+  mobileFavMain: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.md,
+  },
+  mobileFavCover: {
+    width: 60,
+    height: 60,
+    borderRadius: radii.md,
+  },
+  mobileFavTitle: {
+    ...typeScale.headline,
+  },
+  mobileDirText: {
+    flex: 1,
+    gap: 3,
+  },
+  mobileDirSub: {
+    ...typeScale.footnote,
+  },
+  mobileQuickPlayBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  mobileQuickPlayIcon: {
+    marginLeft: 2,
+  },
+  mobileQuickGrid: {
+    flexDirection: 'row',
+    gap: spacing.sm,
+  },
+  mobileQuickCard: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.md,
+    borderRadius: radii.lg,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  mobileQuickCover: {
+    width: 42,
+    height: 42,
+    borderRadius: radii.sm,
+  },
+  mobileQuickText: {
+    flex: 1,
+    gap: 2,
+  },
+  mobileQuickTitle: {
+    ...typeScale.subhead,
+    fontWeight: '600',
+  },
+  mobileSectionTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    gap: spacing.xs,
+  },
+  mobilePlaylistRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    minHeight: 72,
+    paddingLeft: spacing.md,
+    paddingRight: spacing.xs,
+  },
+  mobilePlaylistMain: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    paddingVertical: spacing.sm,
+  },
+  mobilePlaylistCover: {
+    width: 54,
+    height: 54,
+    borderRadius: radii.md,
+  },
+  mobilePlaylistName: {
+    ...typeScale.body,
+    fontWeight: '600',
+  },
+  mobileChevronWrap: {
+    paddingRight: spacing.sm,
+    paddingVertical: spacing.md,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  mobileRowPressed: {
+    opacity: 0.72,
   },
 });

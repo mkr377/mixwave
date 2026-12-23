@@ -78,8 +78,6 @@ export class SyncManager {
   private canonicalize(doc: SyncLibraryDocument): string {
     return JSON.stringify({
       schemaVersion: doc.schemaVersion,
-      deviceId: doc.deviceId,
-      updatedAt: doc.updatedAt,
       favorites: [...doc.favorites]
         .sort((a, b) => a.canonicalKey.localeCompare(b.canonicalKey))
         .map((f) => this.canonicalizeTrack(f)),

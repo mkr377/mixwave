@@ -1,4 +1,5 @@
 import type { SourceBinding } from '../models';
+import { registerSignalTimeout } from '../sources/adapter';
 
 export type PlaybackFailureReason =
   | 'missing_url'
@@ -196,7 +197,12 @@ export class PlaybackValidator {
     const doFetch = async (method: 'HEAD' | 'GET'): Promise<Response> => {
       const mergedHeaders: Record<string, string> = { ...(headers ?? {}) };
       if (method === 'GET') mergedHeaders.Range = 'bytes=0-0';
-      const init: RequestInit = { method, signal };
+      let effectiveSignal = signal;
+      if (!effectiveSignal && typeof AbortController === 'function') {
+        effectiveSignal = new AbortController().signal;
+      }
+      registerSignalTimeout(effectiveSignal, 6000);
+      const init: RequestInit = { method, signal: effectiveSignal };
       if (Object.keys(mergedHeaders).length > 0) {
         init.headers = mergedHeaders;
       }

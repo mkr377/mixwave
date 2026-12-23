@@ -1,4 +1,4 @@
-import { NativeEventEmitter, NativeModules, Platform } from 'react-native';
+import { AppState, NativeEventEmitter, NativeModules, Platform } from 'react-native';
 import { useLibraryStore } from '../store/libraryStore';
 import { usePlayerStore } from '../store/playerStore';
 import { enrichMissingTrackCovers } from './coverEnrichService';
@@ -36,8 +36,10 @@ interface RemoteCommandEvent {
   positionSec?: number;
 }
 
-const PROGRESS_THROTTLE_MS = 2000;
-const INLINE_COVER_PROGRESS_THROTTLE_MS = 5000;
+const FOREGROUND_HEARTBEAT_MS = 15_000;
+const BACKGROUND_HEARTBEAT_MS = 60_000;
+const POSITION_JUMP_SYNC_MS = 3_000;
+const MAX_VERIFIED_COVER_CACHE = 8;
 
 function getNativeModule(): NativeLiveActivityModule | null {
   if (Platform.OS !== 'ios') return null;
@@ -60,6 +62,7 @@ export function startIOSLiveActivityLifecycle(): () => void {
   let lastCoverUrl = '';
   let lastPlaying: boolean | null = null;
   let lastDurationSec = -1;
+  let lastPositionSec = -1;
   let lastProgressPushAt = 0;
 
   let activeResolveSignature = '';
@@ -75,6 +78,8 @@ export function startIOSLiveActivityLifecycle(): () => void {
         lastCoverUrl = '';
         lastPlaying = null;
         lastDurationSec = -1;
+        lastPositionSec = -1;
+        lastProgressPushAt = 0;
         activeResolveSignature = '';
         try {
           nativeModule.endActivity();
@@ -93,14 +98,25 @@ export function startIOSLiveActivityLifecycle(): () => void {
     const verifiedCover = verifiedCoverByTrack.get(track.canonicalKey);
     const coverUrl = verifiedCover ?? candidates[0] ?? '';
 
+    const isBackgrounded = AppState.currentState !== 'active';
     const resolveSignature = `${track.canonicalKey}::${candidates[0] ?? ''}`;
     if (candidates.length > 0 && !verifiedCover && activeResolveSignature !== resolveSignature) {
       activeResolveSignature = resolveSignature;
       const targetKey = track.canonicalKey;
-      void resolveVerifiedMediaCover(track, { wantInlineDataUri: true }).then((resolved) => {
-        const best = resolved?.dataUri ?? resolved?.localUri ?? resolved?.url;
+      // Avoid allocating/bridging inline base64 cover strings while backgrounded
+      // to keep background memory footprint low (especially under LiveContainer).
+      void resolveVerifiedMediaCover(track, { wantInlineDataUri: !isBackgrounded }).then((resolved) => {
+        const best = !isBackgrounded
+          ? (resolved?.dataUri ?? resolved?.localUri ?? resolved?.url)
+          : (resolved?.localUri ?? resolved?.url);
         if (!best) return;
         verifiedCoverByTrack.set(targetKey, best);
+        if (verifiedCoverByTrack.size > MAX_VERIFIED_COVER_CACHE) {
+          const oldestKey = verifiedCoverByTrack.keys().next().value;
+          if (oldestKey !== undefined) {
+            verifiedCoverByTrack.delete(oldestKey);
+          }
+        }
         if (usePlayerStore.getState().currentTrack?.canonicalKey === targetKey) {
           pushState(true);
         }
@@ -111,18 +127,29 @@ export function startIOSLiveActivityLifecycle(): () => void {
     const durationSec = Math.max(0, Math.round(durationMs / 1000));
     const positionSec = Math.max(0, Math.floor(state.positionMs / 1000));
     const now = Date.now();
-    const throttleMs = coverUrl.startsWith('data:image')
-      ? INLINE_COVER_PROGRESS_THROTTLE_MS
-      : PROGRESS_THROTTLE_MS;
+    const heartbeatMs = isBackgrounded
+      ? BACKGROUND_HEARTBEAT_MS
+      : FOREGROUND_HEARTBEAT_MS;
+
+    const expectedPositionSec =
+      lastPositionSec >= 0 && lastProgressPushAt > 0
+        ? lastPlaying
+          ? lastPositionSec + Math.max(0, (now - lastProgressPushAt) / 1000)
+          : lastPositionSec
+        : positionSec;
+    const positionJumped =
+      lastPositionSec >= 0 &&
+      Math.abs(positionSec - expectedPositionSec) * 1000 >= POSITION_JUMP_SYNC_MS;
 
     const metaChanged =
       force ||
       track.canonicalKey !== lastTrackKey ||
       coverUrl !== lastCoverUrl ||
       state.isPlaying !== lastPlaying ||
-      Math.abs(durationSec - lastDurationSec) >= 2;
+      Math.abs(durationSec - lastDurationSec) >= 2 ||
+      positionJumped;
 
-    if (!metaChanged && now - lastProgressPushAt < throttleMs) {
+    if (!metaChanged && now - lastProgressPushAt < heartbeatMs) {
       return;
     }
 
@@ -130,6 +157,7 @@ export function startIOSLiveActivityLifecycle(): () => void {
     lastCoverUrl = coverUrl;
     lastPlaying = state.isPlaying;
     lastDurationSec = durationSec;
+    lastPositionSec = positionSec;
     lastProgressPushAt = now;
 
     try {

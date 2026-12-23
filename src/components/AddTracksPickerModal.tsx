@@ -318,6 +318,7 @@ export function AddTracksPickerModal({
                 initialNumToRender={16}
                 maxToRenderPerBatch={16}
                 windowSize={5}
+                removeClippedSubviews={false}
                 ListEmptyComponent={
                   <Text allowFontScaling style={[styles.emptyText, { color: colors.label2 }]}>
                     {query.trim() ? '没有匹配的歌曲' : '该列表暂无歌曲'}

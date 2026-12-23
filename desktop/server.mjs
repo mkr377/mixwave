@@ -11,6 +11,9 @@ const DIST_DIR = process.env.MIXWAVE_DIST_DIR
   : fs.existsSync(path.resolve(__dirname, 'dist-web', 'index.html'))
     ? path.resolve(__dirname, 'dist-web')
     : path.resolve(__dirname, '..', 'dist-web');
+const DOWNLOADS_DIR = process.env.MIXWAVE_DOWNLOADS_DIR
+  ? path.resolve(process.env.MIXWAVE_DOWNLOADS_DIR)
+  : path.resolve(__dirname, 'data', 'downloads');
 const HOST = '127.0.0.1';
 const DEFAULT_PORT = Number(process.env.MIXWAVE_PORT) || 37421;
 const MAX_PORT = 37521;
@@ -101,6 +104,12 @@ const MIME_TYPES = {
   '.eot': 'application/vnd.ms-fontobject',
   '.wasm': 'application/wasm',
   '.mp3': 'audio/mpeg',
+  '.flac': 'audio/flac',
+  '.m4a': 'audio/mp4',
+  '.aac': 'audio/aac',
+  '.ogg': 'audio/ogg',
+  '.wav': 'audio/wav',
+  '.lrc': 'text/plain; charset=utf-8',
   '.mp4': 'video/mp4',
 };
 
@@ -503,15 +512,418 @@ function serveStatic(req, res, requestUrl) {
     .pipe(res);
 }
 
+function resolveDownloadFilePath(rawRelPath) {
+  if (!rawRelPath || rawRelPath.includes('\0')) return null;
+  let decoded;
+  try {
+    decoded = decodeURIComponent(rawRelPath);
+  } catch {
+    return null;
+  }
+  const normalized = decoded
+    .replace(/\\/g, '/')
+    .replace(/^\/+/, '')
+    .replace(/^web-downloads\/mixwave\//i, '')
+    .replace(/^mixwave\//i, '');
+  if (!normalized || normalized.includes('\0')) return null;
+  const segments = normalized.split('/').filter(Boolean);
+  if (segments.length === 0 || segments.some((seg) => seg === '.' || seg === '..')) {
+    return null;
+  }
+  const resolved = path.resolve(DOWNLOADS_DIR, ...segments);
+  const rootWithSep = DOWNLOADS_DIR.endsWith(path.sep) ? DOWNLOADS_DIR : `${DOWNLOADS_DIR}${path.sep}`;
+  if (!resolved.startsWith(rootWithSep)) return null;
+  return resolved;
+}
+
+function buildDefaultDownloadHeaders(targetUrl, extraHeaders) {
+  const headers = {
+    'User-Agent':
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+    'Accept-Encoding': 'identity',
+  };
+  try {
+    const host = new URL(targetUrl).hostname.toLowerCase();
+    if (host.endsWith('bilivideo.com') || host.endsWith('hdslb.com') || host.endsWith('bilibili.com')) {
+      headers.Referer = 'https://www.bilibili.com/';
+    } else if (host.endsWith('kuwo.cn')) {
+      headers.Referer = 'https://www.kuwo.cn/';
+    } else if (host.endsWith('126.net') || host.endsWith('163.com')) {
+      headers.Referer = 'https://music.163.com/';
+    } else if (host.endsWith('qq.com') || host.endsWith('gtimg.cn')) {
+      headers.Referer = 'https://y.qq.com/';
+    }
+  } catch {
+    // Ignore malformed URL.
+  }
+  if (extraHeaders && typeof extraHeaders === 'object') {
+    for (const [k, v] of Object.entries(extraHeaders)) {
+      if (v !== undefined && v !== null) {
+        setHeaderCaseInsensitive(headers, String(k), String(v));
+      }
+    }
+  }
+  return headers;
+}
+
+function streamRemoteToFile(targetUrl, destPath, headers, options = {}) {
+  const { redirectsLeft = MAX_REDIRECTS, onProgress, signal } = options;
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error('Download aborted'));
+      return;
+    }
+    let target;
+    try {
+      target = new URL(targetUrl);
+    } catch {
+      reject(new Error('Invalid download URL'));
+      return;
+    }
+    if (target.protocol !== 'http:' && target.protocol !== 'https:') {
+      reject(new Error('Unsupported download protocol'));
+      return;
+    }
+    const isHttps = target.protocol === 'https:';
+    const transport = isHttps ? https : http;
+    let settled = false;
+    let outStream = null;
+    let tmpPath = null;
+
+    const cleanupTmp = () => {
+      if (outStream) {
+        outStream.destroy();
+        outStream = null;
+      }
+      if (tmpPath) {
+        const toDelete = tmpPath;
+        tmpPath = null;
+        fs.promises.unlink(toDelete).catch(() => undefined);
+      }
+    };
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      if (signal) signal.removeEventListener('abort', onAbort);
+      cleanupTmp();
+      reject(err);
+    };
+
+    const req = transport.request(
+      {
+        protocol: target.protocol,
+        hostname: target.hostname,
+        port: target.port || undefined,
+        path: `${target.pathname}${target.search}`,
+        method: 'GET',
+        family: 4,
+        headers,
+        agent: isHttps ? httpsAgent : httpAgent,
+      },
+      (upstreamRes) => {
+        const status = upstreamRes.statusCode || 502;
+        const location = upstreamRes.headers.location;
+        if (location && redirectsLeft > 0 && [301, 302, 303, 307, 308].includes(status)) {
+          settled = true;
+          if (signal) signal.removeEventListener('abort', onAbort);
+          upstreamRes.resume();
+          const nextUrl = new URL(location, targetUrl).href;
+          streamRemoteToFile(nextUrl, destPath, headers, {
+            redirectsLeft: redirectsLeft - 1,
+            onProgress,
+            signal,
+          }).then(resolve, reject);
+          return;
+        }
+        if (status < 200 || status >= 300) {
+          upstreamRes.resume();
+          fail(new Error(`Download failed with HTTP ${status}`));
+          return;
+        }
+        const lengthHeader = Number(upstreamRes.headers['content-length'] || '');
+        const totalBytes = Number.isFinite(lengthHeader) && lengthHeader > 0 ? lengthHeader : undefined;
+
+        fs.mkdirSync(path.dirname(destPath), { recursive: true });
+        tmpPath = `${destPath}.${process.pid}.${Date.now()}.part`;
+        const out = fs.createWriteStream(tmpPath, { highWaterMark: 256 * 1024 });
+        outStream = out;
+        let bytes = 0;
+        let lastEmitAt = 0;
+        let lastEmitRatio = -1;
+
+        upstreamRes.on('data', (chunk) => {
+          bytes += chunk.length;
+          if (onProgress) {
+            const now = Date.now();
+            const ratio = totalBytes ? bytes / totalBytes : -1;
+            const timeElapsed = now - lastEmitAt >= 120;
+            const ratioAdvanced = ratio >= 0 && (lastEmitRatio < 0 || ratio - lastEmitRatio >= 0.02);
+            if (timeElapsed || ratioAdvanced) {
+              lastEmitAt = now;
+              if (ratio >= 0) lastEmitRatio = ratio;
+              onProgress({ receivedBytes: bytes, totalBytes });
+            }
+          }
+        });
+        upstreamRes.on('error', fail);
+        out.on('error', fail);
+        out.on('finish', () => {
+          if (settled) return;
+          settled = true;
+          if (signal) signal.removeEventListener('abort', onAbort);
+          const finishedTmp = tmpPath;
+          tmpPath = null;
+          outStream = null;
+          if (!finishedTmp) {
+            reject(new Error('Temporary file missing'));
+            return;
+          }
+          fs.promises
+            .rename(finishedTmp, destPath)
+            .then(() => {
+              onProgress?.({ receivedBytes: bytes, totalBytes: totalBytes ?? bytes });
+              resolve({ bytes });
+            })
+            .catch((err) => {
+              fs.promises.unlink(finishedTmp).catch(() => undefined);
+              reject(err);
+            });
+        });
+        upstreamRes.pipe(out);
+      },
+    );
+
+    const onAbort = () => {
+      req.destroy(new Error('Download aborted'));
+      fail(new Error('Download aborted'));
+    };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+
+    req.setTimeout(45000, () => {
+      req.destroy(new Error('Download timed out'));
+    });
+    req.on('error', fail);
+    req.end();
+  });
+}
+
+async function handleDownloads(req, res, requestUrl) {
+  const method = (req.method || 'GET').toUpperCase();
+  if (method === 'OPTIONS') {
+    res.writeHead(204, CORS_HEADERS);
+    res.end();
+    return;
+  }
+
+  const subPath = requestUrl.pathname.slice('/__downloads'.length).replace(/^\/+/, '');
+
+  if (method === 'POST' && subPath === 'fetch') {
+    let bodyBuf;
+    try {
+      bodyBuf = await readRequestBody(req);
+    } catch {
+      sendJson(res, 400, { ok: false, error: 'Failed to read request body' });
+      return;
+    }
+    let payload;
+    try {
+      payload = JSON.parse(bodyBuf.toString('utf8'));
+    } catch {
+      sendJson(res, 400, { ok: false, error: 'Invalid JSON payload' });
+      return;
+    }
+    const filePath = resolveDownloadFilePath(String(payload?.path || ''));
+    const targetUrl = String(payload?.url || '');
+    if (!filePath || !targetUrl) {
+      sendJson(res, 400, { ok: false, error: 'Missing path or url' });
+      return;
+    }
+    const streamProgress = String(req.headers['x-mixwave-stream-progress'] || '') === '1';
+    const controller = new AbortController();
+    const onClientClose = () => {
+      if (!res.writableEnded) controller.abort();
+    };
+    req.on('close', onClientClose);
+
+    if (streamProgress) {
+      res.writeHead(200, {
+        ...CORS_HEADERS,
+        'Content-Type': 'application/x-ndjson; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Accel-Buffering': 'no',
+      });
+      try {
+        const headers = buildDefaultDownloadHeaders(targetUrl, payload?.headers);
+        const result = await streamRemoteToFile(targetUrl, filePath, headers, {
+          signal: controller.signal,
+          onProgress: ({ receivedBytes, totalBytes }) => {
+            if (!res.writableEnded) {
+              res.write(`${JSON.stringify({ type: 'progress', receivedBytes, totalBytes })}\n`);
+            }
+          },
+        });
+        if (!res.writableEnded) {
+          res.write(`${JSON.stringify({ type: 'done', ok: true, bytes: result.bytes })}\n`);
+          res.end();
+        }
+      } catch (err) {
+        if (!res.writableEnded) {
+          res.write(
+            `${JSON.stringify({
+              type: 'error',
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            })}\n`,
+          );
+          res.end();
+        }
+      } finally {
+        req.removeListener('close', onClientClose);
+      }
+      return;
+    }
+
+    try {
+      const headers = buildDefaultDownloadHeaders(targetUrl, payload?.headers);
+      const result = await streamRemoteToFile(targetUrl, filePath, headers, {
+        signal: controller.signal,
+      });
+      sendJson(res, 200, { ok: true, bytes: result.bytes });
+    } catch (err) {
+      sendJson(res, 502, {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      req.removeListener('close', onClientClose);
+    }
+    return;
+  }
+
+  const filePath = resolveDownloadFilePath(subPath);
+  if (!filePath) {
+    sendJson(res, 400, { ok: false, error: 'Invalid download path' });
+    return;
+  }
+
+  if (method === 'PUT') {
+    let bodyBuf;
+    try {
+      bodyBuf = await readRequestBody(req);
+    } catch {
+      sendJson(res, 400, { ok: false, error: 'Failed to read request body' });
+      return;
+    }
+    await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    await fs.promises.writeFile(tmpPath, bodyBuf);
+    await fs.promises.rename(tmpPath, filePath);
+    sendJson(res, 200, { ok: true, bytes: bodyBuf.length });
+    return;
+  }
+
+  if (method === 'DELETE') {
+    await fs.promises.unlink(filePath).catch((err) => {
+      if (err && err.code !== 'ENOENT') throw err;
+    });
+    sendJson(res, 200, { ok: true });
+    return;
+  }
+
+  if (method !== 'GET' && method !== 'HEAD') {
+    sendJson(res, 405, { ok: false, error: 'Method not allowed' });
+    return;
+  }
+
+  let stat = null;
+  try {
+    stat = await fs.promises.stat(filePath);
+  } catch {
+    stat = null;
+  }
+  if (!stat || !stat.isFile()) {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', ...CORS_HEADERS });
+    res.end('Not Found');
+    return;
+  }
+
+  const ext = path.extname(filePath).toLowerCase();
+  const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+  const cacheControl = ext === '.json' || ext === '.lrc' ? 'no-store' : 'public, max-age=3600';
+  const totalSize = stat.size;
+  const rangeHeader = req.headers.range;
+
+  if (rangeHeader && typeof rangeHeader === 'string' && rangeHeader.startsWith('bytes=')) {
+    const [rawStart, rawEnd] = rangeHeader.slice('bytes='.length).split(',')[0].trim().split('-');
+    let start = rawStart === '' ? NaN : Number.parseInt(rawStart, 10);
+    let end = rawEnd === '' ? NaN : Number.parseInt(rawEnd, 10);
+    if (Number.isNaN(start) && !Number.isNaN(end)) {
+      start = Math.max(0, totalSize - end);
+      end = totalSize - 1;
+    } else if (!Number.isNaN(start) && Number.isNaN(end)) {
+      end = totalSize - 1;
+    }
+    if (Number.isNaN(start) || Number.isNaN(end) || start < 0 || end >= totalSize || start > end) {
+      res.writeHead(416, {
+        'Content-Range': `bytes */${totalSize}`,
+        ...CORS_HEADERS,
+      });
+      res.end();
+      return;
+    }
+    const chunkSize = end - start + 1;
+    res.writeHead(206, {
+      ...CORS_HEADERS,
+      'Content-Type': contentType,
+      'Content-Length': chunkSize,
+      'Content-Range': `bytes ${start}-${end}/${totalSize}`,
+      'Accept-Ranges': 'bytes',
+      'Cache-Control': cacheControl,
+    });
+    if (method === 'HEAD') {
+      res.end();
+      return;
+    }
+    fs.createReadStream(filePath, { start, end })
+      .on('error', () => {
+        if (!res.writableEnded) res.end();
+      })
+      .pipe(res);
+    return;
+  }
+
+  res.writeHead(200, {
+    ...CORS_HEADERS,
+    'Content-Type': contentType,
+    'Content-Length': totalSize,
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': cacheControl,
+  });
+  if (method === 'HEAD') {
+    res.end();
+    return;
+  }
+  fs.createReadStream(filePath)
+    .on('error', () => {
+      if (!res.writableEnded) res.end();
+    })
+    .pipe(res);
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     const requestUrl = new URL(req.url || '/', `http://${HOST}`);
     if (requestUrl.pathname === '/__health') {
-      sendJson(res, 200, { ok: true });
+      sendJson(res, 200, { ok: true, downloads: true });
       return;
     }
     if (requestUrl.pathname === '/__proxy') {
       await handleProxy(req, res, requestUrl);
+      return;
+    }
+    if (requestUrl.pathname === '/__downloads' || requestUrl.pathname.startsWith('/__downloads/')) {
+      await handleDownloads(req, res, requestUrl);
       return;
     }
     serveStatic(req, res, requestUrl);

@@ -1,6 +1,10 @@
 import type { SourceBinding, TrackMeta, UnifiedTrack } from '../models';
 import type { SourceHealthTracker } from '../fallback/SourceHealthTracker';
-import type { SourceAdapter, SourceSearchResult } from './adapter';
+import {
+  registerSignalTimeout,
+  type SourceAdapter,
+  type SourceSearchResult,
+} from './adapter';
 import { buildCanonicalKey } from './fingerprint';
 
 export interface SourceAggregatorOptions {
@@ -91,6 +95,7 @@ export class SourceAggregator {
     externalSignal?: AbortSignal,
   ): Promise<SourceSearchResult[]> {
     const controller = new AbortController();
+    registerSignalTimeout(controller.signal, timeoutMs);
     let timer: ReturnType<typeof setTimeout> | undefined;
     let settled = false;
     const cleanup = () => {

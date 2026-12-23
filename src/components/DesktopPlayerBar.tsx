@@ -18,13 +18,17 @@ import { DESKTOP_PLAYER_BAR_HEIGHT } from '../theme/useResponsive';
 import { radii, spacing, typeScale } from '../theme/tokens';
 import { usePlayerStore } from '../store/playerStore';
 import { useLibraryStore } from '../store/libraryStore';
+import { useSettingsStore } from '../store/settingsStore';
 import { useSyncStore } from '../store/syncStore';
 import {
+  adjustVolume,
   getPlayerEngine,
   playNext,
   playPrevious,
   seekTo,
   setRepeatMode,
+  setVolume,
+  toggleMute,
   togglePlayPause,
   toggleShuffle,
 } from '../services/playbackService';
@@ -258,8 +262,11 @@ export function DesktopPlayerBar(): React.ReactElement {
   const durationMs = usePlayerStore((s) => s.durationMs);
   const repeatMode = usePlayerStore((s) => s.repeatMode);
   const shuffle = usePlayerStore((s) => s.shuffle);
+  const volume = usePlayerStore((s) => s.volume);
+  const muted = usePlayerStore((s) => s.muted);
   const showQueue = usePlayerStore((s) => s.showQueue);
   const setShowQueue = usePlayerStore((s) => s.setShowQueue);
+  const savedVolume = useSettingsStore((s) => s.volume);
 
   const favorites = useLibraryStore((s) => s.favorites);
   const toggleFavorite = useLibraryStore((s) => s.toggleFavorite);
@@ -271,7 +278,66 @@ export function DesktopPlayerBar(): React.ReactElement {
   const dragStartMsRef = useRef(0);
   const dragCurrentMsRef = useRef(0);
 
+  const [volWidth, setVolWidth] = useState(84);
+  const [draggingVol, setDraggingVol] = useState<number | null>(null);
+  const volWidthRef = useRef(84);
+  const volStartRef = useRef(1);
+  const volumeZoneRef = useRef<View | null>(null);
+  const syncedInitialVolRef = useRef(false);
+
   durationRef.current = durationMs;
+
+  useEffect(() => {
+    if (syncedInitialVolRef.current) return;
+    syncedInitialVolRef.current = true;
+    if (typeof savedVolume === 'number' && Number.isFinite(savedVolume) && savedVolume !== volume) {
+      setVolume(savedVolume);
+    }
+  }, [savedVolume, volume]);
+
+  useEffect(() => {
+    if (Platform.OS !== 'web') return;
+    const node = volumeZoneRef.current as unknown as HTMLElement | null;
+    if (!node || typeof node.addEventListener !== 'function') return;
+    const handleWheel = (event: WheelEvent) => {
+      if (!event.deltaY) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const step = event.deltaY < 0 ? 0.05 : -0.05;
+      adjustVolume(step);
+    };
+    node.addEventListener('wheel', handleWheel, { passive: false });
+    return () => {
+      node.removeEventListener('wheel', handleWheel);
+    };
+  }, []);
+
+  const volumePanResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => true,
+        onMoveShouldSetPanResponder: () => true,
+        onPanResponderTerminationRequest: () => false,
+        onPanResponderGrant: (evt) => {
+          const widthPx = Math.max(1, volWidthRef.current);
+          const ratio = Math.max(0, Math.min(1, evt.nativeEvent.locationX / widthPx));
+          const rounded = Math.round(ratio * 100) / 100;
+          volStartRef.current = rounded;
+          setDraggingVol(rounded);
+          setVolume(rounded);
+        },
+        onPanResponderMove: (_evt, gestureState) => {
+          const widthPx = Math.max(1, volWidthRef.current);
+          const ratio = Math.max(0, Math.min(1, volStartRef.current + gestureState.dx / widthPx));
+          const rounded = Math.round(ratio * 100) / 100;
+          setDraggingVol(rounded);
+          setVolume(rounded);
+        },
+        onPanResponderRelease: () => setDraggingVol(null),
+        onPanResponderTerminate: () => setDraggingVol(null),
+      }),
+    [],
+  );
 
   const panResponder = useMemo(
     () =>
@@ -337,6 +403,22 @@ export function DesktopPlayerBar(): React.ReactElement {
     if (!track) return;
     setShowQueue(!showQueue);
   };
+
+  const displayedVolume = draggingVol ?? (muted ? 0 : volume);
+  const volumePercent = Math.round(displayedVolume * 100);
+  const volThumbSize = draggingVol !== null ? 13 : 10;
+  const volThumbLeft = Math.max(
+    0,
+    Math.min(volWidth - volThumbSize, displayedVolume * volWidth - volThumbSize / 2),
+  );
+  const volumeIconName: keyof typeof Ionicons.glyphMap =
+    displayedVolume <= 0
+      ? 'volume-mute-outline'
+      : displayedVolume <= 0.35
+        ? 'volume-low-outline'
+        : displayedVolume <= 0.7
+          ? 'volume-medium-outline'
+          : 'volume-high-outline';
 
   const barBg = isDark ? 'rgba(28, 28, 30, 0.96)' : 'rgba(255, 255, 255, 0.96)';
 
@@ -559,8 +641,72 @@ export function DesktopPlayerBar(): React.ReactElement {
         </View>
       </View>
 
-      {/* Right: Lyrics / Fullscreen / Queue */}
+      {/* Right: Volume + Lyrics / Queue / Fullscreen */}
       <View style={styles.rightZone}>
+        <View
+          ref={volumeZoneRef}
+          style={styles.volumeZone}
+          accessibilityLabel={`音量 ${volumePercent}%`}
+        >
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={displayedVolume <= 0 ? '取消静音' : '静音'}
+            onPress={toggleMute}
+            style={[
+              styles.iconBtn,
+              Platform.OS === 'web' ? ({ cursor: 'pointer' } as never) : null,
+            ]}
+          >
+            <Ionicons
+              name={volumeIconName}
+              size={20}
+              color={displayedVolume <= 0 ? colors.label3 : colors.label}
+            />
+          </Pressable>
+          <View
+            accessibilityRole="adjustable"
+            accessibilityLabel="音量滑块"
+            onLayout={(e) => {
+              const w = Math.max(1, e.nativeEvent.layout.width);
+              volWidthRef.current = w;
+              setVolWidth(w);
+            }}
+            style={[
+              styles.volumeSliderHit,
+              Platform.OS === 'web' ? ({ cursor: 'pointer' } as never) : null,
+            ]}
+            {...volumePanResponder.panHandlers}
+          >
+            <View style={[styles.sliderTrack, { backgroundColor: colors.separator }]}>
+              <View
+                style={[
+                  styles.sliderFill,
+                  {
+                    backgroundColor: colors.accentFill,
+                    width: `${volumePercent}%` as `${number}%`,
+                  },
+                ]}
+              />
+            </View>
+            <View
+              pointerEvents="none"
+              style={[
+                styles.sliderThumb,
+                {
+                  width: volThumbSize,
+                  height: volThumbSize,
+                  borderRadius: volThumbSize / 2,
+                  left: volThumbLeft,
+                  backgroundColor: colors.accentFill,
+                  borderColor: '#FFFFFF',
+                },
+              ]}
+            />
+          </View>
+          <Text style={[styles.volumeText, { color: colors.label3 }]}>
+            {volumePercent}%
+          </Text>
+        </View>
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="歌词与全屏播放"
@@ -733,11 +879,30 @@ const styles = StyleSheet.create({
   },
   rightZone: {
     flex: 1,
-    maxWidth: 260,
+    maxWidth: 400,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'flex-end',
     gap: spacing.sm,
+  },
+  volumeZone: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 6,
+    height: DESKTOP_PLAYER_BAR_HEIGHT - 12,
+    borderRadius: radii.sm,
+  },
+  volumeSliderHit: {
+    width: 84,
+    height: 22,
+    justifyContent: 'center',
+  },
+  volumeText: {
+    width: 34,
+    fontSize: 11,
+    textAlign: 'right',
+    fontVariant: ['tabular-nums'],
   },
   rightPill: {
     flexDirection: 'row',

@@ -258,4 +258,91 @@ describe('DownloadManager quality downgrade and offline storage', () => {
     expect(result.switched).toBe(false);
     expect(search).not.toHaveBeenCalled();
   });
+
+  it('persists completed downloads across restarts and restores audio, cover, and lyrics', async () => {
+    const store = new MemoryFileStore();
+    store.setRemote('https://cdn.example.com/320.mp3', 'audio-bytes');
+    store.setRemote('https://cdn.example.com/cover.jpg', 'cover-bytes');
+
+    const firstManager = new DownloadManager({
+      fileStore: store,
+      rootDir: '/mixwave',
+      resolveUrl: (binding) => ({
+        playUrl: binding.playUrl!,
+        quality: binding.quality,
+        coverUrl: 'https://cdn.example.com/cover.jpg',
+      }),
+      lrcLoader: () => '[00:00.00]晴天歌词',
+    });
+    const downloaded = await firstManager.download(makeTrack());
+    await firstManager.flushPersistence();
+
+    const restarted = new DownloadManager({
+      fileStore: store,
+      rootDir: '/mixwave',
+    });
+    const restored = await restarted.hydrate();
+    expect(restored).toHaveLength(1);
+    expect(restored[0].canonicalKey).toBe('晴天|周杰伦');
+    expect(restored[0].localUri).toBe(downloaded.localUri);
+    expect(restored[0].coverUri).toBe(downloaded.coverUri);
+    expect(restored[0].lrcUri).toBe(downloaded.lrcUri);
+    expect(await restarted.getPlayableLocalUri('晴天|周杰伦')).toBe(downloaded.localUri);
+    expect(await restarted.getLocalLyrics('晴天|周杰伦')).toContain('晴天歌词');
+
+    await restarted.deleteDownload('晴天|周杰伦');
+    const afterDelete = new DownloadManager({
+      fileStore: store,
+      rootDir: '/mixwave',
+    });
+    expect(await afterDelete.hydrate()).toHaveLength(0);
+  });
+
+  it('rebases managed paths when iOS/LiveContainer sandbox root changes and prunes missing files', async () => {
+    const oldRoot = 'file:///var/mobile/Containers/Data/Application/OLD-UUID/Documents/mixwave';
+    const newRoot = 'file:///var/mobile/Containers/Data/Application/NEW-UUID/Documents/mixwave';
+    const store = new MemoryFileStore();
+    store.setRemote('https://cdn.example.com/320.mp3', 'audio-data');
+    store.setRemote('https://cdn.example.com/cover.jpg', 'cover-data');
+
+    const first = new DownloadManager({
+      fileStore: store,
+      rootDir: oldRoot,
+      resolveUrl: (binding) => ({
+        playUrl: binding.playUrl!,
+        quality: binding.quality,
+        coverUrl: 'https://cdn.example.com/cover.jpg',
+      }),
+      lrcLoader: () => '[00:01.00]hello',
+    });
+    const kept = await first.download(makeTrack('保留|歌手'));
+    const missing = await first.download(makeTrack('丢失|歌手'));
+    await first.flushPersistence();
+
+    // Simulate container UUID change: mirror index + kept files under newRoot, omit missing audio.
+    const indexText = await store.readText(`${oldRoot}/downloads-index.json`);
+    expect(indexText).toBeTruthy();
+    await store.writeText(`${newRoot}/downloads-index.json`, indexText!);
+
+    const keptAudioRel = kept.localUri!.slice(oldRoot.length);
+    const keptCoverRel = kept.coverUri!.slice(oldRoot.length);
+    const keptLrcRel = kept.lrcUri!.slice(oldRoot.length);
+    await store.writeText(`${newRoot}${keptAudioRel}`, 'audio-data');
+    await store.writeText(`${newRoot}${keptCoverRel}`, 'cover-data');
+    await store.writeText(`${newRoot}${keptLrcRel}`, '[00:01.00]hello');
+    expect(missing.localUri).toBeDefined();
+
+    const second = new DownloadManager({
+      fileStore: store,
+      rootDir: newRoot,
+    });
+    const restored = await second.hydrate();
+    expect(restored).toHaveLength(1);
+    expect(restored[0].canonicalKey).toBe('保留|歌手');
+    expect(restored[0].localUri).toBe(`${newRoot}${keptAudioRel}`);
+    expect(restored[0].coverUri).toBe(`${newRoot}${keptCoverRel}`);
+    expect(restored[0].lrcUri).toBe(`${newRoot}${keptLrcRel}`);
+    expect(await second.getPlayableLocalUri('保留|歌手')).toBe(`${newRoot}${keptAudioRel}`);
+    expect(await second.getPlayableLocalUri('丢失|歌手')).toBeNull();
+  });
 });

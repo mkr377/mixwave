@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Image,
+  Platform,
   StyleSheet,
   View,
   type ImageStyle,
@@ -17,6 +18,7 @@ import {
   normalizeCoverUri,
   type CoverSizeHint,
 } from '../utils/coverUrl';
+import { resolveWebDownloadUri } from '../platform/webDownloadStore';
 
 export { buildCoverCandidates, normalizeCoverUri };
 
@@ -56,7 +58,10 @@ export const CoverImage = React.memo(function CoverImage({
 
   const fallbackKey = fallbackUris ? fallbackUris.filter(Boolean).join('|') : '';
   const candidates = useMemo(
-    () => buildCoverCandidates(uri, fallbackUris, sizeHint),
+    () =>
+      buildCoverCandidates(uri, fallbackUris, sizeHint).map((candidate) =>
+        Platform.OS === 'web' ? resolveWebDownloadUri(candidate) : candidate,
+      ),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [uri, fallbackKey, sizeHint],
   );
@@ -84,7 +89,11 @@ export const CoverImage = React.memo(function CoverImage({
 
   useEffect(() => {
     if (!activeUri) return;
-    if (activeUri.startsWith('data:') || activeUri.startsWith('file:')) return;
+    if (
+      activeUri.startsWith('data:') ||
+      activeUri.startsWith('file:') ||
+      activeUri.includes('/__downloads/')
+    ) return;
     if (index + 1 >= candidates.length) return;
 
     const isDirectCdn = isMajorDirectCoverHost(activeUri);

@@ -11,7 +11,8 @@ export type SyncTriggerReason =
   | 'foreground'
   | 'background'
   | 'shutdown'
-  | 'periodic';
+  | 'periodic'
+  | 'mutation';
 
 export interface RunSyncOptions {
   reason: SyncTriggerReason;
@@ -20,13 +21,15 @@ export interface RunSyncOptions {
 }
 
 const STARTUP_DELAY_MS = 1800;
+const DIRTY_DEBOUNCE_MS = 3500;
 const MIN_MANUAL_INTERVAL_MS = 8 * 1000;
+const MIN_MUTATION_INTERVAL_MS = 10 * 1000;
 const MIN_AUTO_INTERVAL_MS = 2 * 60 * 1000;
 const MIN_EXIT_INTERVAL_MS = 15 * 1000;
-const FOREGROUND_MIN_INTERVAL_MS = 5 * 60 * 1000;
+const FOREGROUND_MIN_INTERVAL_MS = 30 * 1000;
 const PERIODIC_MIN_MS = 8 * 60 * 1000;
 const PERIODIC_MAX_MS = 15 * 60 * 1000;
-const PERIODIC_IDLE_PULL_MS = 18 * 60 * 1000;
+const PERIODIC_IDLE_PULL_MS = 6 * 60 * 1000;
 const BASE_BACKOFF_MS = 5 * 60 * 1000;
 const MAX_BACKOFF_MS = 30 * 60 * 1000;
 
@@ -88,8 +91,15 @@ function shouldSkipByThrottle(reason: SyncTriggerReason, now: number): boolean {
     return elapsed < MIN_EXIT_INTERVAL_MS;
   }
 
+  if (reason === 'mutation') {
+    return !syncState.dirty || elapsed < MIN_MUTATION_INTERVAL_MS;
+  }
+
   if (reason === 'background' || reason === 'shutdown') {
-    if (!syncState.dirty && syncState.lastSyncAt && now - syncState.lastSyncAt < MIN_AUTO_INTERVAL_MS) {
+    if (syncState.dirty) {
+      return false;
+    }
+    if (syncState.lastSyncAt && now - syncState.lastSyncAt < MIN_AUTO_INTERVAL_MS) {
       return true;
     }
     return elapsed < MIN_EXIT_INTERVAL_MS;
@@ -198,6 +208,26 @@ export function startAutoSyncLifecycle(): () => void {
   let disposed = false;
   let periodicTimer: ReturnType<typeof setTimeout> | null = null;
   let startupTimer: ReturnType<typeof setTimeout> | null = null;
+  let dirtyTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const scheduleDirtyPush = (delayMs = DIRTY_DEBOUNCE_MS) => {
+    if (disposed) return;
+    if (dirtyTimer !== null) clearTimeout(dirtyTimer);
+    dirtyTimer = setTimeout(() => {
+      dirtyTimer = null;
+      if (disposed || !isWebDavLoggedIn(useSettingsStore.getState().webdav)) return;
+      void runWebDavSync({ reason: 'mutation' }).finally(() => {
+        if (
+          !disposed &&
+          useSyncStore.getState().dirty &&
+          Date.now() >= backoffUntil &&
+          dirtyTimer === null
+        ) {
+          scheduleDirtyPush(MIN_MUTATION_INTERVAL_MS);
+        }
+      });
+    }, delayMs);
+  };
 
   const scheduleNextPeriodic = () => {
     if (disposed) return;
@@ -230,16 +260,27 @@ export function startAutoSyncLifecycle(): () => void {
 
     if (mutated && !applyingRemote && isWebDavLoggedIn(useSettingsStore.getState().webdav)) {
       useSyncStore.getState().markDirty('library');
+      scheduleDirtyPush();
     }
   });
 
   // Startup sync after persisted stores rehydrate.
+  let startupSynced = false;
+  const triggerStartupSync = () => {
+    if (disposed || startupSynced) return;
+    if (isWebDavLoggedIn(useSettingsStore.getState().webdav)) {
+      startupSynced = true;
+      void runWebDavSync({ reason: 'startup' });
+    }
+  };
+  const unsubHydration = useSettingsStore.persist?.onFinishHydration?.(() => {
+    if (disposed || startupSynced) return;
+    setTimeout(triggerStartupSync, 300);
+  });
   startupTimer = setTimeout(() => {
     startupTimer = null;
     if (disposed) return;
-    if (isWebDavLoggedIn(useSettingsStore.getState().webdav)) {
-      void runWebDavSync({ reason: 'startup' });
-    }
+    triggerStartupSync();
     scheduleNextPeriodic();
   }, STARTUP_DELAY_MS);
 
@@ -291,7 +332,9 @@ export function startAutoSyncLifecycle(): () => void {
     disposed = true;
     if (startupTimer !== null) clearTimeout(startupTimer);
     if (periodicTimer !== null) clearTimeout(periodicTimer);
+    if (dirtyTimer !== null) clearTimeout(dirtyTimer);
     unsubLibrary();
+    unsubHydration?.();
     appStateSub.remove();
     cleanupWeb?.();
   };

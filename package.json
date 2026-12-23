@@ -14,7 +14,8 @@
     "test:watch": "vitest",
     "build:web": "expo export --platform web --output-dir dist-web",
     "build:exe": "powershell -ExecutionPolicy Bypass -File desktop/native/build-exe.ps1",
-    "desktop": "node desktop/server.mjs"
+    "desktop": "node desktop/server.mjs",
+    "postinstall": "node scripts/patch-rn-screens-blur.mjs"
   },
   "dependencies": {
     "@expo/vector-icons": "^14.0.4",
