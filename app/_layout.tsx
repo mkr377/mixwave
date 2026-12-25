@@ -1,6 +1,6 @@
 import '../src/platform/androidBackgroundFetch';
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Alert, Animated, Easing, NativeModules, Platform, StyleSheet, View } from 'react-native';
+import { Animated, Easing, NativeModules, Platform, StyleSheet, Text, View } from 'react-native';
 import { Stack, usePathname } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -11,6 +11,7 @@ import { computeTabBarMetrics } from '../src/theme/tokens';
 import { useSettingsStore } from '../src/store/settingsStore';
 import { setPlaybackFailureHandler } from '../src/services/playbackService';
 import { hydrateDownloads } from '../src/services/downloadService';
+import { hydrateCoverColorCache } from '../src/utils/coverColorExtractor';
 import { startAutoSyncLifecycle } from '../src/services/syncService';
 import { startAndroidMediaSessionLifecycle } from '../src/services/androidMediaSessionService';
 import { startIOSLiveActivityLifecycle } from '../src/services/iosLiveActivityService';
@@ -96,11 +97,11 @@ function GlobalMobileMiniPlayer(): React.ReactElement | null {
     pathname === '/settings';
   const detailBottom = Math.max(12, safeBottom + 8);
   const detailOffsetDown = Math.max(0, miniPlayerBottom - detailBottom);
-  // On Android, CSS bottom stays fixed at miniPlayerBottom (so Tab routes sit at
-  // translationY = 0 on frame 0 with zero jump), and native ObjectAnimator drives
-  // translationY between 0 (Tab) and +detailOffsetDown (Detail) outside Fabric props.
+  // Keep CSS bottom anchored at miniPlayerBottom on mobile (Android & iOS) so Tab routes
+  // (including Settings when toggling Card <-> Capsule or Aura <-> Classic) sit at
+  // translationY = 0 on frame 0 and can never flash down onto the bottom tab bar.
   const androidTargetOffsetY = isTabRoute ? 0 : detailOffsetDown;
-  const deltaY = isTabRoute ? -detailOffsetDown : 0;
+  const deltaY = isTabRoute ? 0 : detailOffsetDown;
 
   const translateY = useRef(new Animated.Value(deltaY)).current;
   const opacity = useRef(new Animated.Value(1)).current;
@@ -204,7 +205,7 @@ function GlobalMobileMiniPlayer(): React.ReactElement | null {
 
   return (
     <MiniPlayerAnimatedShell
-      bottom={isPlayerRoute ? -360 : detailBottom}
+      bottom={isPlayerRoute ? -360 : miniPlayerBottom}
       hidden={isPlayerRoute}
       translateY={translateY}
       opacity={opacity}
@@ -213,9 +214,14 @@ function GlobalMobileMiniPlayer(): React.ReactElement | null {
 }
 
 function RootNavigator(): React.ReactElement {
-  const { colors } = useTheme();
+  const { colors, isDark } = useTheme();
   const { isDesktop } = useResponsive();
+  const insets = useSafeAreaInsets();
   const playerDismissAnimation = useSettingsStore((s) => s.playerDismissAnimation);
+  const [playbackToast, setPlaybackToast] = useState<{ id: number; text: string } | null>(null);
+  const toastOpacity = useRef(new Animated.Value(0)).current;
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const toastIdRef = useRef(0);
   const isMobileNative = Platform.OS === 'android' || Platform.OS === 'ios';
   const isIOS = Platform.OS === 'ios';
   const useAuraPlayerDismiss =
@@ -284,25 +290,54 @@ function RootNavigator(): React.ReactElement {
     };
   }, [isDesktop, isIOS, useAuraPlayerDismiss]);
   useEffect(() => {
-    setPlaybackFailureHandler((track) => {
-      Alert.alert(
-        '暂无法播放',
-        `未找到「${track.meta.title}」的可用音源，已保持当前播放状态。`,
-      );
+    setPlaybackFailureHandler((track, _message, context) => {
+      const title = track.meta.title || '当前歌曲';
+      const text = context?.willSkipNext
+        ? `「${title}」暂无可用音源，已自动切换下一曲`
+        : `未找到「${title}」的可用音源`;
+      toastIdRef.current += 1;
+      setPlaybackToast({ id: toastIdRef.current, text });
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+      }
+      toastOpacity.stopAnimation();
+      Animated.timing(toastOpacity, {
+        toValue: 1,
+        duration: 160,
+        easing: Easing.out(Easing.quad),
+        useNativeDriver: Platform.OS !== 'web',
+      }).start();
+      toastTimerRef.current = setTimeout(() => {
+        Animated.timing(toastOpacity, {
+          toValue: 0,
+          duration: 220,
+          easing: Easing.in(Easing.quad),
+          useNativeDriver: Platform.OS !== 'web',
+        }).start(({ finished }) => {
+          if (finished) {
+            setPlaybackToast(null);
+          }
+        });
+      }, 2600);
     });
+    void hydrateCoverColorCache();
     void hydrateDownloads();
     const stopSync = startAutoSyncLifecycle();
     const stopAndroidMedia = startAndroidMediaSessionLifecycle();
     const stopIOSLiveActivity = startIOSLiveActivityLifecycle();
     const stopDesktopTaskbar = startDesktopTaskbarLifecycle();
     return () => {
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
       stopSync();
       stopAndroidMedia();
       stopIOSLiveActivity();
       stopDesktopTaskbar();
       setPlaybackFailureHandler(null);
     };
-  }, []);
+  }, [toastOpacity]);
   return (
     <View nativeID="mixwave-root-container" collapsable={false} style={styles.root}>
       <Stack
@@ -382,6 +417,37 @@ function RootNavigator(): React.ReactElement {
       ) : (
         <GlobalMobileMiniPlayer />
       )}
+      {playbackToast ? (
+        <Animated.View
+          key={playbackToast.id}
+          pointerEvents="none"
+          style={[
+            styles.playbackToastWrap,
+            {
+              top: Math.max(16, insets.top + 12),
+              opacity: toastOpacity,
+            },
+          ]}
+        >
+          <View
+            style={[
+              styles.playbackToastPill,
+              {
+                backgroundColor: isDark
+                  ? 'rgba(36, 36, 40, 0.94)'
+                  : 'rgba(24, 24, 28, 0.90)',
+                borderColor: isDark
+                  ? 'rgba(255, 255, 255, 0.14)'
+                  : 'rgba(255, 255, 255, 0.10)',
+              },
+            ]}
+          >
+            <Text numberOfLines={2} style={styles.playbackToastText}>
+              {playbackToast.text}
+            </Text>
+          </View>
+        </Animated.View>
+      ) : null}
     </View>
   );
 }
@@ -408,6 +474,28 @@ const styles = StyleSheet.create({
   },
   iosStagingOpacity: {
     opacity: 0.01,
+  },
+  playbackToastWrap: {
+    position: 'absolute',
+    left: 20,
+    right: 20,
+    alignItems: 'center',
+    zIndex: 120,
+    elevation: 40,
+  },
+  playbackToastPill: {
+    maxWidth: 420,
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    borderRadius: 999,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  playbackToastText: {
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '600',
+    textAlign: 'center',
+    lineHeight: 18,
   },
 });
 

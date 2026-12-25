@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ActivityIndicator,
   Alert,
+  Animated,
   FlatList,
   Platform,
   Pressable,
@@ -10,6 +11,7 @@ import {
   Text,
   View,
   type ListRenderItemInfo,
+  type ViewToken,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
@@ -25,8 +27,14 @@ import {
   CoverImage,
   DesktopPageShell,
   LocatePlayingButton,
+  PlaylistAmbientBackdrop,
+  TOP_VEIL_FEATHER_TAIL,
+  TapFeedbackOverlay,
   TrackRow,
+  formatCollectionTotalDuration,
+  usePlaylistAmbientPalette,
   useScrollLocateVisibility,
+  useTapFeedback,
 } from '../src/components';
 import { useResponsive, useTheme } from '../src/theme';
 import { useSettingsStore } from '../src/store/settingsStore';
@@ -36,7 +44,7 @@ import { useLibraryStore } from '../src/store/libraryStore';
 import { useDownloadStore } from '../src/store/downloadStore';
 import { usePlayerStore } from '../src/store/playerStore';
 import { useSyncStore } from '../src/store/syncStore';
-import { playTrack } from '../src/services/playbackService';
+import { playTrack, setShuffle } from '../src/services/playbackService';
 import { getDownloadManager } from '../src/services/downloadService';
 import {
   enrichMissingTrackCovers,
@@ -58,9 +66,14 @@ export default function CollectionScreen(): React.ReactElement {
     subtitle?: string;
     coverUrl?: string;
   }>();
-  const { colors } = useTheme();
+  const { colors, isDark } = useTheme();
   const insets = useSafeAreaInsets();
   const { isDesktop, contentWidth, contentPadding } = useResponsive();
+  const scrollY = useRef(new Animated.Value(0)).current;
+  const playAllTap = useTapFeedback();
+  const shuffleTap = useTapFeedback();
+  const favoriteAllTap = useTapFeedback();
+  const savePlaylistTap = useTapFeedback();
   const innerDesktopWidth = Math.min(1160, Math.max(480, contentWidth - contentPadding * 2));
   const favorites = useLibraryStore((s) => s.favorites);
   const toggleFavorite = useLibraryStore((s) => s.toggleFavorite);
@@ -221,11 +234,22 @@ export default function CollectionScreen(): React.ReactElement {
 
   const handlePlayAll = () => {
     if (tracks.length === 0) return;
+    playAllTap.triggerTap();
+    setShuffle(false);
     playTrack(tracks[0], tracks);
+  };
+
+  const handleShufflePlay = () => {
+    if (tracks.length === 0) return;
+    shuffleTap.triggerTap();
+    setShuffle(true);
+    const randomIndex = Math.floor(Math.random() * tracks.length);
+    playTrack(tracks[randomIndex], tracks);
   };
 
   const handleFavoriteAll = () => {
     if (tracks.length === 0) return;
+    favoriteAllTap.triggerTap();
     const added = addFavorites(tracks);
     if (added > 0) {
       useSyncStore.getState().markDirty(`favorites:${Date.now()}`);
@@ -238,6 +262,7 @@ export default function CollectionScreen(): React.ReactElement {
 
   const handleSaveAsPlaylist = () => {
     if (tracks.length === 0) return;
+    savePlaylistTap.triggerTap();
     const saved = importPlaylist(collection.title, tracks);
     useSyncStore.getState().markDirty(`playlist:${saved.id}`);
     void enrichMissingTrackCovers(tracks, tracks.length);
@@ -281,48 +306,27 @@ export default function CollectionScreen(): React.ReactElement {
   }, []);
 
   const renderMobileTrackItem = useCallback(
-    ({ item, index }: ListRenderItemInfo<UnifiedTrack>) => {
-      const isFirst = index === 0;
-      const isLast = index === visibleTracks.length - 1;
-      return (
-        <View
-          style={[
-            styles.mobileRowWrap,
-            {
-              backgroundColor: colors.bgCell,
-              borderColor: colors.separator,
-              borderTopWidth: isFirst ? StyleSheet.hairlineWidth : 0,
-              borderBottomWidth: isLast ? StyleSheet.hairlineWidth : 0,
-              borderTopLeftRadius: isFirst ? radii.lg : 0,
-              borderTopRightRadius: isFirst ? radii.lg : 0,
-              borderBottomLeftRadius: isLast ? radii.lg : 0,
-              borderBottomRightRadius: isLast ? radii.lg : 0,
-            },
-          ]}
-        >
-          <TrackRow
-            track={item}
-            showSourceBadge={false}
-            onPress={() => handleTrackPress(item)}
-            isFavorite={favoriteKeySet.has(item.canonicalKey)}
-            onToggleFavorite={() => handleToggleFavorite(item)}
-            downloadStatus={downloadStatusMap.get(item.canonicalKey)}
-            onDownload={() => handleDownloadTrack(item)}
-            onCoverFailed={handleTrackCoverFailed}
-          />
-        </View>
-      );
-    },
+    ({ item }: ListRenderItemInfo<UnifiedTrack>) => (
+      <TrackRow
+        track={item}
+        showSourceBadge={false}
+        hideBottomBorder
+        onPress={() => handleTrackPress(item)}
+        isFavorite={favoriteKeySet.has(item.canonicalKey)}
+        onToggleFavorite={() => handleToggleFavorite(item)}
+        downloadStatus={downloadStatusMap.get(item.canonicalKey)}
+        onDownload={() => handleDownloadTrack(item)}
+        onCoverFailed={handleTrackCoverFailed}
+        style={styles.mobileFlatRow}
+      />
+    ),
     [
-      colors.bgCell,
-      colors.separator,
       downloadStatusMap,
       favoriteKeySet,
       handleDownloadTrack,
       handleToggleFavorite,
       handleTrackCoverFailed,
       handleTrackPress,
-      visibleTracks.length,
     ],
   );
 
@@ -366,79 +370,178 @@ export default function CollectionScreen(): React.ReactElement {
     }
   };
 
+  const coverFallbackUris = useMemo(
+    () => tracks.slice(0, 8).map((t) => t.meta.coverUrl),
+    [tracks],
+  );
+  const totalDurationLabel = useMemo(
+    () => formatCollectionTotalDuration(tracks.map((t) => t.meta)),
+    [tracks],
+  );
+  const mobileMetaSummary = loading
+    ? '正在加载曲目…'
+    : totalDurationLabel
+      ? `${tracks.length} 首歌曲 · ${totalDurationLabel}`
+      : `${tracks.length} 首歌曲`;
+  const topBarHeight = 52;
+  const topAuraHeight = insets.top + topBarHeight + 308;
+  const topBarBgOpacity = useMemo(
+    () =>
+      scrollY.interpolate({
+        inputRange: [88, 156],
+        outputRange: [0, 1],
+        extrapolate: 'clamp',
+      }),
+    [scrollY],
+  );
+  const topBarTitleOpacity = useMemo(
+    () =>
+      scrollY.interpolate({
+        inputRange: [108, 168],
+        outputRange: [0, 1],
+        extrapolate: 'clamp',
+      }),
+    [scrollY],
+  );
+  const handleMobileScroll = useMemo(
+    () =>
+      Animated.event(
+        [{ nativeEvent: { contentOffset: { y: scrollY } } }],
+        {
+          useNativeDriver: true,
+          listener: notifyScroll,
+        },
+      ),
+    [notifyScroll, scrollY],
+  );
+  // Extract color from the active collection hero artwork only (never fall through to
+  // unrelated later tracks if the hero cover fails decoding).
+  const ambientPalette = usePlaylistAmbientPalette(
+    coverUri,
+    undefined,
+    isDark,
+  );
+  const secondaryActionBg = isDark
+    ? 'rgba(255, 255, 255, 0.14)'
+    : 'rgba(0, 0, 0, 0.08)';
+  const topVeilHeight = insets.top + topBarHeight + TOP_VEIL_FEATHER_TAIL;
+
   const mobileHeaderElement = (
-    <View style={styles.mobileHeaderWrap}>
-      <View
-        style={[
-          styles.heroCard,
-          { backgroundColor: colors.bgCell, borderColor: colors.separator },
-        ]}
-      >
-        <CoverImage
-          uri={coverUri}
-          fallbackUris={tracks.slice(0, 8).map((t) => t.meta.coverUrl)}
-          style={styles.cover}
-          fallbackStyle={styles.coverFallback}
-          fallbackIcon="musical-notes"
-          fallbackIconSize={44}
-          fallbackIconColor={colors.label2}
-        />
-        <View style={styles.heroMeta}>
+    <View
+      style={[
+        styles.mobileHeaderWrap,
+        { paddingTop: insets.top + topBarHeight + 12 },
+      ]}
+    >
+      <View style={styles.mobileHeroRow}>
+        <View
+          style={[
+            styles.mobileCoverShadow,
+            {
+              shadowColor: colors.shadow,
+              shadowOpacity: isDark ? 0.42 : 0.18,
+            },
+          ]}
+        >
+          <View style={styles.mobileCoverClip}>
+            <CoverImage
+              uri={coverUri}
+              fallbackUris={coverFallbackUris}
+              style={styles.mobileCover}
+              fallbackStyle={styles.coverFallback}
+              fallbackIcon="musical-notes"
+              fallbackIconSize={44}
+              fallbackIconColor={colors.label2}
+            />
+          </View>
+        </View>
+        <View style={styles.mobileHeroMeta}>
           <Text
             allowFontScaling
             numberOfLines={2}
-            style={[styles.title, { color: colors.label }]}
+            style={[styles.mobileTitle, { color: colors.label }]}
           >
             {collection.title}
           </Text>
           {collection.subtitle ? (
-            <Text allowFontScaling numberOfLines={2} style={[styles.subtitle, { color: colors.label2 }]}>
+            <Text
+              allowFontScaling
+              numberOfLines={1}
+              style={[styles.subtitle, { color: colors.label2, marginTop: 3 }]}
+            >
               {collection.subtitle}
             </Text>
           ) : null}
-          <Text allowFontScaling style={[styles.countText, { color: colors.label2 }]}>
-            {loading ? '正在加载曲目…' : `共 ${tracks.length} 首歌曲`}
+          <Text
+            allowFontScaling
+            numberOfLines={1}
+            style={[styles.countText, { color: colors.label2, marginTop: 4 }]}
+          >
+            {mobileMetaSummary}
           </Text>
+          {tracks.length > 0 ? (
+            <View style={styles.mobileActionRow}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="播放全部"
+                onPress={handlePlayAll}
+                style={({ pressed }) => [
+                  styles.mobilePrimaryIconAction,
+                  { backgroundColor: colors.accentFill },
+                  pressed ? styles.actionPressed : null,
+                ]}
+              >
+                <Ionicons
+                  name="play"
+                  size={18}
+                  color={colors.onAccent}
+                  style={styles.playIconOpticalShift}
+                />
+                <TapFeedbackOverlay opacity={playAllTap.opacity} color="rgba(255,255,255,0.28)" />
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="随机播放"
+                onPress={handleShufflePlay}
+                style={({ pressed }) => [
+                  styles.mobileCircleIconAction,
+                  { backgroundColor: secondaryActionBg },
+                  pressed ? styles.actionPressed : null,
+                ]}
+              >
+                <Ionicons name="shuffle" size={18} color={colors.label} />
+                <TapFeedbackOverlay opacity={shuffleTap.opacity} color={shuffleTap.overlayColor} />
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="全部喜欢"
+                onPress={handleFavoriteAll}
+                style={({ pressed }) => [
+                  styles.mobileCircleIconAction,
+                  { backgroundColor: secondaryActionBg },
+                  pressed ? styles.actionPressed : null,
+                ]}
+              >
+                <Ionicons name="heart-outline" size={18} color={colors.label} />
+                <TapFeedbackOverlay opacity={favoriteAllTap.opacity} color={favoriteAllTap.overlayColor} />
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="存为歌单"
+                onPress={handleSaveAsPlaylist}
+                style={({ pressed }) => [
+                  styles.mobileCircleIconAction,
+                  { backgroundColor: secondaryActionBg },
+                  pressed ? styles.actionPressed : null,
+                ]}
+              >
+                <Ionicons name="bookmark-outline" size={17} color={colors.label} />
+                <TapFeedbackOverlay opacity={savePlaylistTap.opacity} color={savePlaylistTap.overlayColor} />
+              </Pressable>
+            </View>
+          ) : null}
         </View>
       </View>
-
-      {tracks.length > 0 ? (
-        <View style={styles.actionRow}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="播放全部"
-            onPress={handlePlayAll}
-            style={[styles.primaryAction, { backgroundColor: colors.accentFill }]}
-          >
-            <Ionicons name="play" size={18} color={colors.onAccent} />
-            <Text allowFontScaling style={[styles.primaryActionText, { color: colors.onAccent }]}>
-              播放全部
-            </Text>
-          </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="全部喜欢"
-            onPress={handleFavoriteAll}
-            style={[styles.secondaryAction, { backgroundColor: colors.fillSecondary }]}
-          >
-            <Ionicons name="heart-outline" size={18} color={colors.accentText} />
-            <Text allowFontScaling style={[styles.secondaryActionText, { color: colors.label }]}>
-              全部喜欢
-            </Text>
-          </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="存为歌单"
-            onPress={handleSaveAsPlaylist}
-            style={[styles.secondaryAction, { backgroundColor: colors.fillSecondary }]}
-          >
-            <Ionicons name="bookmark-outline" size={18} color={colors.label} />
-            <Text allowFontScaling style={[styles.secondaryActionText, { color: colors.label }]}>
-              收藏歌单
-            </Text>
-          </Pressable>
-        </View>
-      ) : null}
     </View>
   );
 
@@ -491,7 +594,44 @@ export default function CollectionScreen(): React.ReactElement {
       </View>
     ) : null;
 
-  const usePlainScrollForMobile = isSimilar || visibleTracks.length <= 40;
+  const viewabilityConfigRef = useRef({
+    itemVisiblePercentThreshold: 15,
+    minimumViewTime: 120,
+  });
+
+  const onViewableItemsChangedRef = useRef(
+    ({ viewableItems }: { viewableItems: ViewToken<UnifiedTrack>[] }) => {
+      const pending: UnifiedTrack[] = [];
+      for (const token of viewableItems) {
+        const track = token.item;
+        if (!track) continue;
+        if (
+          needsCoverEnrichment(track) &&
+          !enrichedKeysRef.current.has(track.canonicalKey)
+        ) {
+          enrichedKeysRef.current.add(track.canonicalKey);
+          pending.push(track);
+        }
+      }
+      if (pending.length === 0) return;
+      void resolveTrackCoversBatch(pending, {
+        allowSearchFallback: true,
+        maxSearchFallback: 12,
+        onBatchResolved: (batch) => {
+          setTracks((prev) => {
+            let changed = false;
+            const next = prev.map((item) => {
+              const found = batch[item.canonicalKey];
+              if (!found || !needsCoverEnrichment(item)) return item;
+              changed = true;
+              return { ...item, meta: { ...item.meta, coverUrl: found } };
+            });
+            return changed ? next : prev;
+          });
+        },
+      });
+    },
+  );
 
   const handleBack = useCallback(() => {
     if (router.canGoBack()) {
@@ -518,62 +658,43 @@ export default function CollectionScreen(): React.ReactElement {
       style={[
         styles.safe,
         {
-          backgroundColor: colors.bgGrouped,
-          paddingTop: insets.top,
+          backgroundColor: isDesktop ? colors.bgGrouped : ambientPalette.surfaceColor,
+          paddingTop: isDesktop ? insets.top : 0,
           paddingBottom: isDesktop ? insets.bottom : 0,
         },
       ]}
     >
-      <View style={[styles.topBar, isDesktop && { paddingHorizontal: contentPadding }]}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="返回"
-          onPress={handleBack}
-          style={styles.backButton}
-        >
-          <Ionicons name="chevron-back" size={26} color={colors.label} />
-        </Pressable>
-        <Text allowFontScaling numberOfLines={1} style={[styles.topTitle, { color: colors.label }]}>
-          {collection.title}
-        </Text>
-        <View style={styles.backButton} />
-      </View>
+      {!isDesktop ? (
+        <PlaylistAmbientBackdrop
+          uri={coverUri}
+          fallbackUris={coverFallbackUris}
+          palette={ambientPalette}
+          scrollY={scrollY}
+          topAuraHeight={topAuraHeight}
+        />
+      ) : null}
 
-      {!isDesktop && usePlainScrollForMobile ? (
-        <ScrollView
-          ref={scrollRef}
-          style={[styles.mobileList, { backgroundColor: colors.bgGrouped }]}
-          contentContainerStyle={{
-            paddingBottom: 118 + insets.bottom,
-          }}
-          showsVerticalScrollIndicator={false}
-          keyboardShouldPersistTaps="handled"
-          onScroll={notifyScroll}
-          onScrollBeginDrag={notifyScroll}
-          scrollEventThrottle={100}
-        >
-          {mobileHeaderElement}
-          {visibleTracks.length === 0
-            ? mobileEmptyElement
-            : visibleTracks.map((item, index) => (
-                <React.Fragment key={keyExtractor(item, index)}>
-                  {renderMobileTrackItem({
-                    item,
-                    index,
-                    separators: {
-                      highlight: () => undefined,
-                      unhighlight: () => undefined,
-                      updateProps: () => undefined,
-                    },
-                  })}
-                </React.Fragment>
-              ))}
-          {mobileFooterElement}
-        </ScrollView>
-      ) : !isDesktop ? (
-        <FlatList
+      {isDesktop ? (
+        <View style={[styles.topBar, { paddingHorizontal: contentPadding }]}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="返回"
+            onPress={handleBack}
+            style={styles.backButton}
+          >
+            <Ionicons name="chevron-back" size={26} color={colors.label} />
+          </Pressable>
+          <Text allowFontScaling numberOfLines={1} style={[styles.topTitle, { color: colors.label }]}>
+            {collection.title}
+          </Text>
+          <View style={styles.backButton} />
+        </View>
+      ) : null}
+
+      {!isDesktop ? (
+        <Animated.FlatList
           ref={flatListRef}
-          style={[styles.mobileList, { backgroundColor: colors.bgGrouped }]}
+          style={styles.mobileList}
           data={visibleTracks}
           renderItem={renderMobileTrackItem}
           keyExtractor={keyExtractor}
@@ -587,13 +708,15 @@ export default function CollectionScreen(): React.ReactElement {
           showsVerticalScrollIndicator={false}
           keyboardShouldPersistTaps="handled"
           initialNumToRender={10}
-          maxToRenderPerBatch={8}
+          maxToRenderPerBatch={6}
           updateCellsBatchingPeriod={40}
-          windowSize={5}
+          windowSize={7}
           removeClippedSubviews={false}
-          onScroll={notifyScroll}
+          onScroll={handleMobileScroll}
           onScrollBeginDrag={notifyScroll}
-          scrollEventThrottle={100}
+          scrollEventThrottle={16}
+          viewabilityConfig={viewabilityConfigRef.current}
+          onViewableItemsChanged={onViewableItemsChangedRef.current}
           onScrollToIndexFailed={(info) => {
             flatListRef.current?.scrollToOffset({
               offset: Math.max(0, info.averageItemLength * info.index),
@@ -801,6 +924,40 @@ export default function CollectionScreen(): React.ReactElement {
       </ScrollView>
       )}
 
+      {!isDesktop ? (
+        <View pointerEvents="box-none" style={[styles.mobileTopBarOverlay, { paddingTop: insets.top }]}>
+          <Animated.View
+            pointerEvents="none"
+            style={[
+              styles.mobileTopVeilLayer,
+              ambientPalette.topVeilStyle,
+              {
+                height: topVeilHeight,
+                opacity: topBarBgOpacity,
+              },
+            ]}
+          />
+          <View style={styles.topBar}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="返回"
+              onPress={handleBack}
+              style={styles.backButton}
+            >
+              <Ionicons name="chevron-back" size={26} color={colors.label} />
+            </Pressable>
+            <Animated.Text
+              allowFontScaling
+              numberOfLines={1}
+              style={[styles.topTitle, { color: colors.label, opacity: topBarTitleOpacity }]}
+            >
+              {collection.title}
+            </Animated.Text>
+            <View style={styles.backButton} />
+          </View>
+        </View>
+      ) : null}
+
       <LocatePlayingButton
         visible={currentTrackIndex >= 0 && locateVisible}
         onPress={handleLocateCurrentTrack}
@@ -814,20 +971,94 @@ export default function CollectionScreen(): React.ReactElement {
 
 const styles = StyleSheet.create({
   safe: { flex: 1 },
-  mobileList: { flex: 1 },
-  mobileHeaderWrap: {
-    paddingHorizontal: spacing.lg,
-    paddingBottom: spacing.md,
-    gap: spacing.md,
+  mobileList: {
+    flex: 1,
+    backgroundColor: 'transparent',
   },
-  mobileRowWrap: {
-    marginHorizontal: spacing.lg,
-    borderLeftWidth: StyleSheet.hairlineWidth,
-    borderRightWidth: StyleSheet.hairlineWidth,
+  mobileTopBarOverlay: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    zIndex: 20,
+  },
+  mobileTopVeilLayer: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+  },
+  mobileHeaderWrap: {
+    paddingHorizontal: spacing.xl,
+    paddingBottom: 22,
+  },
+  mobileHeroRow: {
+    flexDirection: 'row',
+    gap: spacing.lg,
+    alignItems: 'center',
+  },
+  mobileCoverShadow: {
+    borderRadius: 16,
+    shadowOffset: { width: 0, height: 8 },
+    shadowRadius: 16,
+    elevation: 8,
+  },
+  mobileCoverClip: {
+    width: 116,
+    height: 116,
+    borderRadius: 16,
     overflow: 'hidden',
   },
+  mobileCover: {
+    width: 116,
+    height: 116,
+    borderRadius: 16,
+  },
+  mobileHeroMeta: {
+    flex: 1,
+    justifyContent: 'center',
+  },
+  mobileTitle: {
+    ...typeScale.title2,
+    fontWeight: '700',
+  },
+  mobileActionRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginTop: 12,
+  },
+  mobilePrimaryIconAction: {
+    position: 'relative',
+    overflow: 'hidden',
+    width: 52,
+    height: 38,
+    borderRadius: 19,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  playIconOpticalShift: {
+    marginLeft: 2,
+  },
+  mobileCircleIconAction: {
+    position: 'relative',
+    overflow: 'hidden',
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  actionPressed: {
+    opacity: 0.72,
+    transform: [{ scale: 0.94 }],
+  },
+  mobileFlatRow: {
+    paddingLeft: spacing.xl,
+    paddingRight: spacing.xs,
+  },
   mobileFooterWrap: {
-    paddingHorizontal: spacing.lg,
+    paddingHorizontal: spacing.xl,
     paddingTop: spacing.sm,
   },
   topBar: {

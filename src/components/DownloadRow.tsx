@@ -1,5 +1,13 @@
 import React from 'react';
-import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import {
+  Platform,
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+  type StyleProp,
+  type ViewStyle,
+} from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import type { DownloadRecord, SourceBinding, UnifiedTrack } from '../core/models';
 import { resolveWebDownloadUri } from '../platform/webDownloadStore';
@@ -18,6 +26,7 @@ export interface DownloadRowProps {
   onRetry: () => void;
   onDelete: () => void;
   hideBottomBorder?: boolean;
+  style?: StyleProp<ViewStyle>;
 }
 
 export function getDownloadRecordCovers(
@@ -83,6 +92,7 @@ export const DownloadRow = React.memo(function DownloadRow({
   onRetry,
   onDelete,
   hideBottomBorder = false,
+  style,
 }: DownloadRowProps): React.ReactElement {
   const { colors } = useTheme();
   const { opacity, overlayColor, triggerTap } = useTapFeedback();
@@ -108,6 +118,7 @@ export const DownloadRow = React.memo(function DownloadRow({
           borderBottomColor: colors.separator,
           borderBottomWidth: hideBottomBorder ? 0 : StyleSheet.hairlineWidth,
         },
+        style,
       ]}
     >
       <Pressable

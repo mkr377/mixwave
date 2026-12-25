@@ -4,6 +4,17 @@ import { importExternalPlaylist } from '../src/core/playlist/PlaylistImporter';
 import { rehydrateTrack, useLibraryStore } from '../src/store/libraryStore';
 import { usePlayerStore } from '../src/store/playerStore';
 import {
+  buildTinyColorSampleUri,
+  derivePlaylistSurfaceRgb,
+  extractCoverRgb,
+  extractJpegDcRgb,
+  getCachedCoverRgb,
+  hydrateCoverColorCache,
+  prefetchCoverRgb,
+  resetCoverColorCacheForTests,
+} from '../src/utils/coverColorExtractor';
+import { clearMemoryFallbackStorage } from '../src/store/storage';
+import {
   buildCoverCandidates,
   isUnreliableCoverUrl,
   normalizeKuwoCoverUrl,
@@ -434,5 +445,94 @@ describe('playlist/favorites/discover cover enrichment & self-healing', () => {
     expect(resolved.get('qilixiang::zhoujielun')).toBe(
       'https://y.gtimg.cn/music/photo_new/T002R500x500M000003DFRzD192KKD.jpg',
     );
+  });
+
+  it('derives hue-matched light/dark playlist surface colors and compact sample URIs', () => {
+    const warmLight = derivePlaylistSurfaceRgb([210, 145, 70], false);
+    const violetLight = derivePlaylistSurfaceRgb([110, 82, 200], false);
+    const warmDark = derivePlaylistSurfaceRgb([210, 145, 70], true);
+
+    // Warm cover tints surface visibly warm (like #F7EAE2); violet cover tints visibly lavender.
+    expect(warmLight[0] - warmLight[2]).toBeGreaterThanOrEqual(16);
+    expect(violetLight[2] - violetLight[0]).toBeGreaterThanOrEqual(12);
+    expect(warmLight[0]).toBeGreaterThanOrEqual(235);
+    expect(warmDark[0]).toBeGreaterThan(warmDark[2]);
+    expect(warmDark[0]).toBeLessThan(48);
+
+    expect(
+      buildTinyColorSampleUri('https://p2.music.126.net/abc/123.jpg?param=360y360'),
+    ).toBe('https://p2.music.126.net/abc/123.jpg?imageView=1&thumbnail=48y48&type=jpg');
+    expect(
+      buildTinyColorSampleUri('https://img1.kuwo.cn/star/albumcover/500/49/4/835663815.jpg'),
+    ).toBe('https://img1.kuwo.cn/star/albumcover/120/49/4/835663815.jpg');
+    expect(extractJpegDcRgb(new Uint8Array([0, 1, 2, 3]))).toBeNull();
+  });
+
+  it('decodes base64 JPEG covers, persists RGB cache across cold starts, and supports fallback cache hits', async () => {
+    vi.useFakeTimers();
+    try {
+      clearMemoryFallbackStorage();
+      resetCoverColorCacheForTests();
+
+      // Build a minimal valid 8x8 Baseline JPEG (SOF0, 1 MCU, DC quant = 8)
+      // with warm orange-ish DC values: Y=+22, Cb=-48, Cr=+52.
+      const dqt = [0xff, 0xdb, 0x00, 0x43, 0x00, 8, ...new Array(63).fill(1)];
+      const sof0 = [
+        0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x08, 0x00, 0x08, 0x03,
+        0x01, 0x11, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00,
+      ];
+      const dhtDc = [
+        0xff, 0xc4, 0x00, 0x16, 0x00,
+        1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 6, 5,
+      ];
+      const dhtAc = [
+        0xff, 0xc4, 0x00, 0x14, 0x10,
+        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0,
+      ];
+      const sos = [
+        0xff, 0xda, 0x00, 0x0c, 0x03, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x00, 0x3f, 0x00,
+      ];
+      const scan = [0xd6, 0x47, 0xad, 0x1f];
+      const jpegBytes = new Uint8Array([0xff, 0xd8, ...dqt, ...sof0, ...dhtDc, ...dhtAc, ...sos, ...scan, 0xff, 0xd9]);
+      const dataUri = `data:image/jpeg;base64,${Buffer.from(jpegBytes).toString('base64')}`;
+
+      const localKey = 'file:///downloads/covers/warm-track.jpg';
+      const extracted = await extractCoverRgb(localKey, [dataUri]);
+      expect(extracted).not.toBeNull();
+      // Warm orange: R > B
+      expect(extracted![0]).toBeGreaterThan(extracted![2]);
+
+      // Synchronous hit by primary local key and by fallback dataUri.
+      expect(getCachedCoverRgb(localKey)).toEqual(extracted);
+      expect(getCachedCoverRgb('file:///downloads/covers/other.jpg', [dataUri])).toEqual(extracted);
+      expect(getCachedCoverRgb('file:///downloads/covers/unrelated.jpg')).toBeNull();
+
+      // Flush debounced persistence write to storage.
+      await vi.advanceTimersByTimeAsync(700);
+
+      // Simulate cold start: clear in-memory cache and re-hydrate from storage.
+      resetCoverColorCacheForTests();
+      expect(getCachedCoverRgb(localKey)).toBeNull();
+      await hydrateCoverColorCache();
+      expect(getCachedCoverRgb(localKey)).toEqual(extracted);
+
+      // Background prefetch aliases an already-cached same-track fallback directly onto primary key.
+      const aliasedKey = 'file:///downloads/covers/aliased.jpg';
+      prefetchCoverRgb(aliasedKey, [dataUri]);
+      expect(getCachedCoverRgb(aliasedKey)).toEqual(extracted);
+
+      // Background prefetch also extracts and caches a brand-new uncached cover asynchronously.
+      resetCoverColorCacheForTests();
+      clearMemoryFallbackStorage();
+      const prefetchedKey = 'file:///downloads/covers/prefetched.jpg';
+      prefetchCoverRgb(prefetchedKey, [dataUri]);
+      await vi.runAllTimersAsync();
+      expect(getCachedCoverRgb(prefetchedKey)).toEqual(extracted);
+    } finally {
+      vi.useRealTimers();
+      resetCoverColorCacheForTests();
+    }
   });
 });

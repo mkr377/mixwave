@@ -47,6 +47,10 @@ export interface FallbackResolverOptions {
     change: { reason: 'auto-switch'; providerId: string },
   ) => void;
   providerNames?: Record<string, string>;
+  /** Skip redundant HTTP HEAD probes for bindings verified within this window (ms). Defaults to 120_000. */
+  recentVerifyTtlMs?: number;
+  /** Cache confirmed-unplayable tracks briefly (ms) so repeated skips do not hammer upstream APIs into 429 rate limits. */
+  unplayableCacheTtlMs?: number;
 }
 
 export function bindingIdentity(binding: SourceBinding): string {
@@ -71,6 +75,16 @@ export class FallbackResolver {
   private readonly getLocalUri?: (track: UnifiedTrack) => Promise<string | null> | string | null;
   private readonly onTrackUpdated?: FallbackResolverOptions['onTrackUpdated'];
   private readonly providerNames: Record<string, string>;
+  private readonly recentVerifyTtlMs: number;
+  private readonly unplayableCacheTtlMs: number;
+  private readonly unplayableCache = new Map<
+    string,
+    { expiresAt: number; bindingsSig: string; message: string; failureReason: PlaybackFailureReason }
+  >();
+  private readonly verifiedBindingCache = new Map<
+    string,
+    { binding: SourceBinding; verifiedAt: number }
+  >();
 
   constructor(options: FallbackResolverOptions) {
     this.aggregator = options.aggregator;
@@ -83,6 +97,15 @@ export class FallbackResolver {
     this.getLocalUri = options.getLocalUri;
     this.onTrackUpdated = options.onTrackUpdated;
     this.providerNames = options.providerNames ?? {};
+    this.recentVerifyTtlMs = options.recentVerifyTtlMs ?? 120_000;
+    this.unplayableCacheTtlMs = options.unplayableCacheTtlMs ?? 0;
+  }
+
+  private bindingsSignature(track: UnifiedTrack): string {
+    return [
+      bindingIdentity(track.primaryBinding),
+      ...track.bindings.map((b) => `${bindingIdentity(b)}:${b.playUrl ? '1' : '0'}`),
+    ].join('|');
   }
 
   private isFallbackAllowed(options: ResolvePlaybackOptions): boolean {
@@ -121,37 +144,99 @@ export class FallbackResolver {
     });
   }
 
+  private shouldPenalizeProvider(reason: PlaybackFailureReason): boolean {
+    // Expired/missing URLs and VIP preview truncation are strictly per-track;
+    // HTTP/network errors still record health (at most once per provider per resolve),
+    // while the last-resort probe ensures a circuit-open provider never falsely skips
+    // a genuinely playable track.
+    return reason !== 'expired' && reason !== 'missing_url' && reason !== 'preview_truncated';
+  }
+
   private async checkBinding(
     track: UnifiedTrack,
     binding: SourceBinding,
     options: ResolvePlaybackOptions,
     now: number,
+    penalizedProviders?: Set<string>,
   ): Promise<{ ok: boolean; binding: SourceBinding; reason?: PlaybackFailureReason; detail?: string }> {
     let candidate = binding;
     const probe = options.probe ?? this.validator.hasFetch;
+    let refreshedViaAdapter = false;
+    const id = bindingIdentity(candidate);
+
+    // Check in-memory recently verified binding cache first (survives setQueue resets).
+    if (this.recentVerifyTtlMs > 0) {
+      const cached = this.verifiedBindingCache.get(id);
+      if (
+        cached &&
+        cached.binding.playUrl &&
+        now >= cached.verifiedAt &&
+        now - cached.verifiedAt < this.recentVerifyTtlMs &&
+        !this.validator.isExpired(cached.binding, now) &&
+        (!candidate.playUrl || candidate.playUrl === cached.binding.playUrl)
+      ) {
+        candidate = { ...candidate, ...cached.binding, verifiedAt: cached.verifiedAt };
+      }
+    }
 
     // Refresh missing or expired URLs through the adapter when possible.
     if ((!candidate.playUrl || this.validator.isExpired(candidate, now)) && this.aggregator) {
       try {
         candidate = await this.aggregator.resolvePlayUrl(candidate, { signal: options.signal });
+        refreshedViaAdapter = true;
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         return { ok: false, binding: candidate, reason: 'network_error', detail: message };
       }
     }
 
+    // Reuse recently verified, non-expired cached URLs without firing another HEAD probe
+    // on every track switch (avoids CDN/gateway 429 rate-limit false negatives).
+    const recentlyVerified =
+      !refreshedViaAdapter &&
+      Boolean(candidate.playUrl) &&
+      !this.validator.isExpired(candidate, now) &&
+      candidate.verifiedAt !== undefined &&
+      now >= candidate.verifiedAt &&
+      now - candidate.verifiedAt < this.recentVerifyTtlMs;
+
     const context = {
       now,
       expectedDurationMs: track.meta.durationMs,
       signal: options.signal,
     };
-    const validation = probe
-      ? await this.validator.probeBinding(candidate, context)
-      : this.validator.validateBinding(candidate, context);
+    let validation =
+      probe && !recentlyVerified
+        ? await this.validator.probeBinding(candidate, context)
+        : this.validator.validateBinding(candidate, context);
+
+    // If a cached (un-refreshed) playUrl failed probing (e.g. one-time CDN token or 403/429),
+    // refresh the playUrl once through the adapter before giving up on this binding.
+    if (!validation.valid && !refreshedViaAdapter && this.aggregator) {
+      try {
+        const refreshed = await this.aggregator.resolvePlayUrl(
+          { ...candidate, playUrl: undefined, expiresAt: undefined, verifiedAt: undefined },
+          { signal: options.signal },
+        );
+        if (refreshed.playUrl && refreshed.playUrl !== candidate.playUrl) {
+          candidate = refreshed;
+          refreshedViaAdapter = true;
+          validation = probe
+            ? await this.validator.probeBinding(candidate, context)
+            : this.validator.validateBinding(candidate, context);
+        }
+      } catch {
+        // Keep the original validation failure below.
+      }
+    }
 
     if (!validation.valid) {
       const reason = validation.reason ?? 'http_error';
-      if (reason !== 'expired' && reason !== 'missing_url') {
+      if (
+        this.shouldPenalizeProvider(reason) &&
+        (!penalizedProviders || !penalizedProviders.has(candidate.providerId))
+      ) {
+        penalizedProviders?.add(candidate.providerId);
         this.health.recordFailure(candidate.providerId);
       }
       return { ok: false, binding: candidate, reason, detail: validation.detail };
@@ -159,10 +244,16 @@ export class FallbackResolver {
 
     const verified: SourceBinding = {
       ...candidate,
-      verifiedAt: now,
+      verifiedAt: recentlyVerified ? candidate.verifiedAt : now,
       latencyMs: candidate.latencyMs ?? binding.latencyMs,
     };
-    if (probe) this.health.recordSuccess(verified.providerId);
+    if (this.recentVerifyTtlMs > 0 && verified.playUrl && verified.verifiedAt !== undefined) {
+      this.verifiedBindingCache.set(bindingIdentity(verified), {
+        binding: verified,
+        verifiedAt: verified.verifiedAt,
+      });
+    }
+    if (probe && !recentlyVerified) this.health.recordSuccess(verified.providerId);
     return { ok: true, binding: verified };
   }
 
@@ -179,6 +270,7 @@ export class FallbackResolver {
       try {
         const localUri = await this.getLocalUri(track);
         if (localUri) {
+          this.unplayableCache.delete(track.canonicalKey);
           return {
             ok: true,
             origin: 'local',
@@ -193,6 +285,30 @@ export class FallbackResolver {
       }
     }
 
+    const canUseUnplayableCache =
+      this.unplayableCacheTtlMs > 0 &&
+      allowFallback &&
+      excluded.size === 0 &&
+      !options.skipLocal;
+    const currentBindingsSig = canUseUnplayableCache ? this.bindingsSignature(track) : '';
+    if (canUseUnplayableCache) {
+      const cachedFail = this.unplayableCache.get(track.canonicalKey);
+      if (
+        cachedFail &&
+        cachedFail.expiresAt > now &&
+        cachedFail.bindingsSig === currentBindingsSig
+      ) {
+        return {
+          ok: false,
+          origin: 'none',
+          track,
+          switched: false,
+          failureReason: cachedFail.failureReason,
+          message: cachedFail.message,
+        };
+      }
+    }
+
     // Layer 2: cached bindings ordered by health (primary only when autoFallback is disabled).
     const isImportedPlaceholder =
       track.primaryBinding.providerId === 'imported' &&
@@ -200,6 +316,8 @@ export class FallbackResolver {
     const ordered = allowFallback
       ? this.orderBindings(track.bindings, track.primaryBinding)
       : [track.primaryBinding];
+    const penalizedProviders = new Set<string>();
+    const skippedByCircuit: Array<{ original: SourceBinding; effective: SourceBinding }> = [];
     let lastReason: PlaybackFailureReason | undefined;
     let lastDetail: string | undefined;
 
@@ -222,11 +340,18 @@ export class FallbackResolver {
       }
       if (excluded.has(bindingIdentity(effectiveBinding))) continue;
       if (!this.health.isAvailable(effectiveBinding.providerId)) {
+        skippedByCircuit.push({ original: binding, effective: effectiveBinding });
         lastReason = lastReason ?? 'http_error';
         lastDetail = `Circuit open for ${effectiveBinding.providerId}`;
         continue;
       }
-      const checked = await this.checkBinding(track, effectiveBinding, options, now);
+      const checked = await this.checkBinding(
+        track,
+        effectiveBinding,
+        options,
+        now,
+        penalizedProviders,
+      );
       if (!checked.ok) {
         lastReason = checked.reason ?? lastReason;
         lastDetail = checked.detail ?? lastDetail;
@@ -319,7 +444,13 @@ export class FallbackResolver {
         scored.sort((a, b) => b.total - a.total);
 
         for (const entry of scored) {
-          const checked = await this.checkBinding(track, entry.binding, options, now);
+          const checked = await this.checkBinding(
+            track,
+            entry.binding,
+            options,
+            now,
+            penalizedProviders,
+          );
           if (!checked.ok) {
             lastReason = checked.reason ?? lastReason;
             lastDetail = checked.detail ?? lastDetail;
@@ -368,15 +499,76 @@ export class FallbackResolver {
       }
     }
 
+    // Last-resort probe: if all healthy sources failed, still give this track's own
+    // circuit-skipped bindings one chance so a transient circuit trip from another
+    // unplayable track never falsely skips a genuinely playable track.
+    for (const { original, effective } of skippedByCircuit) {
+      const checked = await this.checkBinding(
+        track,
+        effective,
+        options,
+        now,
+        penalizedProviders,
+      );
+      if (!checked.ok) {
+        lastReason = checked.reason ?? lastReason;
+        lastDetail = checked.detail ?? lastDetail;
+        continue;
+      }
+      const selected = checked.binding;
+      const isPrimary =
+        original.providerId !== 'imported' &&
+        bindingIdentity(selected) === bindingIdentity(track.primaryBinding);
+      const providerName = this.providerName(selected.providerId);
+      const updatedBindings = [
+        selected,
+        ...track.bindings.filter(
+          (b) => b.providerId !== 'imported' && bindingIdentity(b) !== bindingIdentity(selected),
+        ),
+      ];
+      const updatedTrack: UnifiedTrack = {
+        ...track,
+        primaryBinding: selected,
+        bindings: updatedBindings,
+      };
+      if (!isPrimary) {
+        this.onTrackUpdated?.(updatedTrack, {
+          reason: 'auto-switch',
+          providerId: selected.providerId,
+        });
+      }
+      return {
+        ok: true,
+        origin: 'cached-binding',
+        track: updatedTrack,
+        binding: selected,
+        playUrl: selected.playUrl,
+        switched: !isPrimary,
+        providerName,
+        message: isPrimary ? undefined : `已自动切换至 ${providerName}`,
+      };
+    }
+
+    const failureReason = lastReason ?? 'missing_url';
+    const failureMessage =
+      lastDetail ??
+      (allowFallback ? '所有音源均不可用' : '当前音源不可用（自动换源已关闭）');
+    if (canUseUnplayableCache) {
+      this.unplayableCache.set(track.canonicalKey, {
+        expiresAt: now + this.unplayableCacheTtlMs,
+        bindingsSig: currentBindingsSig,
+        message: failureMessage,
+        failureReason,
+      });
+    }
+
     return {
       ok: false,
       origin: 'none',
       track,
       switched: false,
-      failureReason: lastReason ?? 'missing_url',
-      message:
-        lastDetail ??
-        (allowFallback ? '所有音源均不可用' : '当前音源不可用（自动换源已关闭）'),
+      failureReason,
+      message: failureMessage,
     };
   }
 
@@ -390,12 +582,14 @@ export class FallbackResolver {
     reason: PlaybackFailureReason = 'decode_error',
     options: ResolvePlaybackOptions = {},
   ): Promise<ResolvedPlayback> {
+    this.verifiedBindingCache.delete(bindingIdentity(failedBinding));
+    this.unplayableCache.delete(track.canonicalKey);
     this.health.recordFailure(failedBinding.providerId);
     const excluded = new Set(options.excludeBindingKeys ?? []);
     excluded.add(bindingIdentity(failedBinding));
     const cleanedBindings = track.bindings.map((b) =>
       bindingIdentity(b) === bindingIdentity(failedBinding)
-        ? { ...b, expiresAt: options.now ?? this.now() }
+        ? { ...b, expiresAt: options.now ?? this.now(), verifiedAt: undefined }
         : b,
     );
     const updated: UnifiedTrack = { ...track, bindings: cleanedBindings };

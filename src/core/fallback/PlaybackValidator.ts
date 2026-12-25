@@ -210,10 +210,16 @@ export class PlaybackValidator {
     };
     try {
       let res = await doFetch('HEAD');
+      if (res.status === 429) {
+        // Brief backoff on transient rate limiting before falling back to GET/failure.
+        await new Promise((resolve) => setTimeout(resolve, 350));
+        res = await doFetch('HEAD');
+      }
       const hasCustomHeaders = Boolean(headers && Object.keys(headers).length > 0);
       if (
         res.status === 405 ||
         res.status === 501 ||
+        res.status === 429 ||
         (res.status === 403 && hasCustomHeaders)
       ) {
         const rangeRes = await doFetch('GET');

@@ -1,7 +1,10 @@
 import type { RepeatMode, UnifiedTrack } from '../core/models';
 import { FallbackResolver } from '../core/fallback/FallbackResolver';
 import { PlaybackValidator } from '../core/fallback/PlaybackValidator';
-import { AudioPlayerEngine } from '../core/player/AudioPlayerEngine';
+import {
+  AudioPlayerEngine,
+  type PlaybackFailureContext,
+} from '../core/player/AudioPlayerEngine';
 import type { AudioPlaybackBackend } from '../core/player/AudioPlaybackEngineTypes';
 import { ExpoAvBackend } from '../core/player/ExpoAvBackend';
 import { useLibraryStore } from '../store/libraryStore';
@@ -21,17 +24,27 @@ export interface CreatePlayerEngineOptions {
   getLocalUri?: (track: UnifiedTrack) => Promise<string | null> | string | null;
 }
 
+export type PlaybackFailureHandler = (
+  track: UnifiedTrack,
+  message: string,
+  context?: PlaybackFailureContext,
+) => void;
+
 let engine: AudioPlayerEngine | null = null;
-let playbackFailureHandler: ((track: UnifiedTrack, message: string) => void) | null = null;
+let playbackFailureHandler: PlaybackFailureHandler | null = null;
 
 export function setPlaybackFailureHandler(
-  handler: ((track: UnifiedTrack, message: string) => void) | null,
+  handler: PlaybackFailureHandler | null,
 ): void {
   playbackFailureHandler = handler;
 }
 
-function notifyPlaybackFailure(track: UnifiedTrack, message: string): void {
-  playbackFailureHandler?.(track, message);
+function notifyPlaybackFailure(
+  track: UnifiedTrack,
+  message: string,
+  context?: PlaybackFailureContext,
+): void {
+  playbackFailureHandler?.(track, message, context);
 }
 
 function handleAutoSwitchedTrack(track: UnifiedTrack): void {
@@ -56,6 +69,8 @@ export function createPlayerEngine(
       overrides.getLocalUri ??
       ((track) => getDownloadManager().getPlayableLocalUri(track.canonicalKey)),
     onTrackUpdated: (track) => handleAutoSwitchedTrack(track),
+    recentVerifyTtlMs: 120_000,
+    unplayableCacheTtlMs: 30_000,
     providerNames: {
       kuwo: '酷我音乐',
       meting: 'GD 聚合音乐',
@@ -78,8 +93,8 @@ export function createPlayerEngine(
       useLibraryStore.getState().recordRecent(track);
       useSyncStore.getState().markDirty(`recent:${track.canonicalKey}`);
     },
-    onPlaybackFailed: (track, message) => {
-      notifyPlaybackFailure(track, message);
+    onPlaybackFailed: (track, message, context) => {
+      notifyPlaybackFailure(track, message, context);
     },
   });
 }

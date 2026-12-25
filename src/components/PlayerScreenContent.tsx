@@ -58,6 +58,7 @@ import {
   configureClassicPlayerPull,
 } from '../services/auraPlayerController';
 import { formatDuration } from '../utils/format';
+import { prefetchCoverRgb } from '../utils/coverColorExtractor';
 
 const QUEUE_ROW_HEIGHT = 60;
 
@@ -1054,6 +1055,12 @@ export function PlayerScreenContent({
   }, [effectiveCoverUrl, track]);
 
   useEffect(() => {
+    if (!isDesktop && effectiveCoverUrl) {
+      prefetchCoverRgb(effectiveCoverUrl, fallbackCoverUris);
+    }
+  }, [effectiveCoverUrl, fallbackCoverUris, isDesktop]);
+
+  useEffect(() => {
     if (!effectiveCoverUrl) {
       loadedBgUriRef.current = undefined;
       bgCoverOpacity.setValue(0);
@@ -1212,6 +1219,17 @@ export function PlayerScreenContent({
             height: coverSize,
             shadowColor: colors.shadow,
           },
+          Platform.OS === 'ios'
+            ? {
+                // Match MixWaveAuraPlayerAnimator.swift sharedCover shadow 1:1
+                // and provide an opaque backing so RN Fabric generates the same rounded shadowPath.
+                backgroundColor: colors.bgElevated,
+                shadowColor: '#000000',
+                shadowOffset: { width: 0, height: 12 },
+                shadowRadius: 18,
+                shadowOpacity: isDark ? 0.36 : 0.20,
+              }
+            : null,
         ]}
       >
         <CoverImage
@@ -1472,7 +1490,7 @@ export function PlayerScreenContent({
                 sourceId: track.canonicalKey,
                 title: `相似于「${track.meta.title}」`,
                 subtitle: '正在匹配相似歌曲…',
-                coverUrl: track.meta.coverUrl ?? '',
+                coverUrl: effectiveCoverUrl ?? track.meta.coverUrl ?? '',
               },
             };
             if (isDesktop || Platform.OS === 'web') {

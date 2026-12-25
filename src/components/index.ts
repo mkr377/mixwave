@@ -14,3 +14,4 @@ export * from './DraggableTrackList';
 export * from './LocatePlayingButton';
 export * from './AddTracksPickerModal';
 export * from './DownloadRow';
+export * from './PlaylistAmbientBackdrop';

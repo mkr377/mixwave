@@ -37,6 +37,7 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
     static let miniSurface = "mixwave-aura-mini-surface"
     static let miniCover = "mixwave-aura-mini-cover"
     static let miniCoverVisual = "mixwave-aura-mini-cover-visual"
+    static let miniVinylRotator = "mixwave-aura-mini-vinyl-rotator"
     static let miniMeta = "mixwave-aura-mini-meta"
     static let miniTitle = "mixwave-aura-mini-title"
     static let miniArtist = "mixwave-aura-mini-artist"
@@ -114,11 +115,13 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
 
   private var lastNotifiedOpen: Bool?
   private var lastNotifiedInteractive: Bool?
+  private var vinylNeedsZeroOnSettle: Bool = false
 
   // MiniPlayer tab <-> detail vertical offset animation
   private var hasAppliedMiniOffsetOnce: Bool = false
   private var lastAppliedMiniOffsetPt: CGFloat = 0.0
   private var currentMiniOffsetPt: CGFloat = 0.0
+  private var isApplyingMiniOffsetTransform: Bool = false
   private var offsetAnimDisplayLink: CADisplayLink?
   private var offsetAnimStartPt: CGFloat = 0.0
   private var offsetAnimTargetPt: CGFloat = 0.0
@@ -731,10 +734,41 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
 
   // MARK: - MiniLayer Tab <-> Detail Offset Animation
 
+  private func applyMiniLayerOffsetTransform(_ miniLayer: UIView, offsetPt: CGFloat) {
+    let targetTransform: CGAffineTransform = abs(offsetPt) > 0.05
+      ? CGAffineTransform(translationX: 0, y: offsetPt)
+      : .identity
+    MWMarkViewMutated(miniLayer, .transform)
+    isApplyingMiniOffsetTransform = true
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    miniLayer.transform = targetTransform
+    CATransaction.commit()
+    isApplyingMiniOffsetTransform = false
+  }
+
+  /// Synchronously restores `miniLayer.transform` if React Native Fabric reset it during
+  /// a style/layout commit (e.g. Card <-> Capsule height change when anchored on Detail).
+  @discardableResult
+  private func ensureMiniLayerOffsetTransform() -> Bool {
+    guard hasAppliedMiniOffsetOnce,
+          offsetAnimDisplayLink == nil,
+          let miniLayer = findView(ID.miniLayer) else {
+      return false
+    }
+    let expectedPt = currentMiniOffsetPt
+    if abs(miniLayer.transform.ty - expectedPt) <= 0.25 {
+      return false
+    }
+    applyMiniLayerOffsetTransform(miniLayer, offsetPt: expectedPt)
+    return true
+  }
+
   private func syncMiniLayerOffset(targetPt: CGFloat, immediate: Bool) {
     guard let miniLayer = findView(ID.miniLayer) else { return }
+    let targetChanged = !hasAppliedMiniOffsetOnce || abs(lastAppliedMiniOffsetPt - targetPt) > 0.25
     let transformDrifted = abs(miniLayer.transform.ty - targetPt) > 0.25
-    if !transformDrifted && hasAppliedMiniOffsetOnce && abs(lastAppliedMiniOffsetPt - targetPt) < 0.25 {
+    if !transformDrifted && !targetChanged {
       return
     }
     hasAppliedMiniOffsetOnce = true
@@ -743,12 +777,12 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
 
     stopOffsetAnimation()
 
-    if immediate || expansion > 0.05 {
+    // If the target offset did not actually change and only `miniLayer.transform` drifted
+    // (e.g. Fabric reset transform during Card <-> Capsule layout), snap back synchronously
+    // instead of running a CADisplayLink animation so the MiniPlayer never flashes on the TabBar.
+    if immediate || !targetChanged || expansion > 0.05 {
       currentMiniOffsetPt = targetPt
-      MWMarkViewMutated(miniLayer, .transform)
-      miniLayer.transform = abs(targetPt) > 0.05
-        ? CGAffineTransform(translationX: 0, y: targetPt)
-        : .identity
+      applyMiniLayerOffsetTransform(miniLayer, offsetPt: targetPt)
       if expansion <= 0.05 && springDisplayLink == nil && dragMode == .none {
         anchorsCaptured = false
         applyMorphFrame(rawE: expansion, isSettled: true)
@@ -781,10 +815,7 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
     currentMiniOffsetPt = curPt
 
     if let miniLayer = findView(ID.miniLayer) {
-      MWMarkViewMutated(miniLayer, .transform)
-      miniLayer.transform = abs(curPt) > 0.05
-        ? CGAffineTransform(translationX: 0, y: curPt)
-        : .identity
+      applyMiniLayerOffsetTransform(miniLayer, offsetPt: curPt)
     }
     if expansion <= 0.001 && springDisplayLink == nil && dragMode == .none {
       anchorsCaptured = false
@@ -837,6 +868,21 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
       miniLayoutObservations.append(
         target.observe(\.center, options: [.old, .new]) { _, change in
           if change.oldValue != change.newValue {
+            scheduleSync()
+          }
+        }
+      )
+    }
+    if let miniLayer = miniLayer {
+      miniLayoutObservations.append(
+        miniLayer.observe(\.transform, options: [.new]) { [weak self, weak miniLayer] _, _ in
+          guard let self = self, let miniLayer = miniLayer else { return }
+          guard self.enabled, self.hasTrack, !self.isApplyingMiniOffsetTransform,
+                self.hasAppliedMiniOffsetOnce, self.offsetAnimDisplayLink == nil else {
+            return
+          }
+          if abs(miniLayer.transform.ty - self.currentMiniOffsetPt) > 0.25 {
+            self.applyMiniLayerOffsetTransform(miniLayer, offsetPt: self.currentMiniOffsetPt)
             scheduleSync()
           }
         }
@@ -1041,6 +1087,10 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
   private func applyMorphFrame(rawE: CGFloat, isSettled: Bool) {
     guard let surface = findView(ID.surface),
           surface.bounds.width > 0, surface.bounds.height > 0 else { return }
+
+    if ensureMiniLayerOffsetTransform() {
+      anchorsCaptured = false
+    }
 
     if !anchorsCaptured {
       captureAnchors()
@@ -1272,6 +1322,12 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
     }
 
     // 6. Anchor handoff + shared element live interpolation
+    if isCapsule && !settledCollapsed {
+      vinylNeedsZeroOnSettle = true
+      if let vinylRotator = findView(ID.miniVinylRotator) {
+        vinylRotator.transform = .identity
+      }
+    }
     if morphing, let sharedLayer = sharedLayer {
       MWMarkViewMutated(sharedLayer, [.hidden, .alpha])
       sharedLayer.isHidden = false
@@ -1559,6 +1615,12 @@ final class MixWaveAuraPlayerAnimator: NSObject, UIGestureRecognizerDelegate {
       }
     } else {
       // Settled (e == 0 or e == 1): hide flight layer (keep alpha = 1.0) and restore real interactive anchors
+      if isCapsule && settledCollapsed && vinylNeedsZeroOnSettle {
+        vinylNeedsZeroOnSettle = false
+        if let vinylRotator = findView(ID.miniVinylRotator) {
+          vinylRotator.transform = .identity
+        }
+      }
       if let sharedLayer = sharedLayer {
         MWMarkViewMutated(sharedLayer, [.hidden, .alpha])
         sharedLayer.isHidden = true

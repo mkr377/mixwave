@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   ActivityIndicator,
+  InteractionManager,
   Platform,
   Pressable,
   ScrollView,
@@ -21,22 +22,26 @@ import {
 import { CoverImage, GlassSurface } from '../../src/components';
 import { useResponsive, useTheme } from '../../src/theme';
 import { radii, spacing, typeScale, touchTarget } from '../../src/theme/tokens';
+import { prefetchCoverRgb } from '../../src/utils/coverColorExtractor';
 
 function SafeCoverImage({
   uri,
   style,
   iconSize,
   iconName = 'musical-notes',
+  sizeHint = 'card',
 }: {
   uri?: string;
   style: object;
   iconSize: number;
   iconName?: keyof typeof Ionicons.glyphMap;
+  sizeHint?: 'thumb' | 'card' | 'full';
 }): React.ReactElement {
   const { colors } = useTheme();
   return (
     <CoverImage
       uri={uri}
+      sizeHint={sizeHint}
       style={style}
       fallbackStyle={styles.coverFallback}
       fallbackIcon={iconName}
@@ -68,17 +73,25 @@ export default function DiscoverScreen(): React.ReactElement {
       const dailyBase: DiscoverCollection = { ...NETEASE_DAILY_RECOMMEND_COLLECTION };
       setFeaturedPlaylists([dailyBase, ...feed.featuredPlaylists]);
       // Prefetch daily recommendation tracks so its cover is fresh and opening it is instant.
-      void fetchDiscoverCollectionDetail(dailyBase, { forceRefresh, timeoutMs: 8000 })
-        .then((detail) => {
-          setFeaturedPlaylists((prev) =>
-            prev.map((item) =>
-              item.id === dailyBase.id ? detail.collection : item,
-            ),
-          );
+      const hydrateDaily = (attempt = 0) => {
+        void fetchDiscoverCollectionDetail(dailyBase, {
+          forceRefresh: forceRefresh || attempt > 0,
+          timeoutMs: 9000,
         })
-        .catch(() => {
-          // Keep placeholder entry on transient failure.
-        });
+          .then((detail) => {
+            setFeaturedPlaylists((prev) =>
+              prev.map((item) =>
+                item.id === dailyBase.id ? detail.collection : item,
+              ),
+            );
+          })
+          .catch(() => {
+            if (attempt < 1) {
+              setTimeout(() => hydrateDaily(attempt + 1), 1500);
+            }
+          });
+      };
+      hydrateDaily(0);
       setHotCharts(feed.hotCharts);
     } finally {
       setLoading(false);
@@ -89,11 +102,35 @@ export default function DiscoverScreen(): React.ReactElement {
     void loadFeed(false);
   }, [loadFeed]);
 
+  // Pre-warm cover dominant colors for visible Discover playlists & charts on mobile
+  // so opening /collection hits cache synchronously on frame 0 with no background snap.
+  useEffect(() => {
+    if (isDesktop) return;
+    const task = InteractionManager.runAfterInteractions(() => {
+      for (const item of featuredPlaylists.slice(0, 12)) {
+        if (item.coverUrl) {
+          prefetchCoverRgb(item.coverUrl);
+        }
+      }
+      for (const chart of hotCharts.slice(0, 12)) {
+        if (chart.coverUrl) {
+          prefetchCoverRgb(chart.coverUrl);
+        }
+      }
+    });
+    return () => {
+      task.cancel();
+    };
+  }, [featuredPlaylists, hotCharts, isDesktop]);
+
   const openSearch = () => {
     router.push('/search');
   };
 
   const openCollection = (item: DiscoverCollection) => {
+    if (!isDesktop && item.coverUrl) {
+      prefetchCoverRgb(item.coverUrl);
+    }
     router.push({
       pathname: '/collection',
       params: {
@@ -340,19 +377,14 @@ export default function DiscoverScreen(): React.ReactElement {
                   accessibilityRole="button"
                   accessibilityLabel={item.title}
                   onPress={() => openCollection(item)}
-                  style={[
-                    styles.chartRow,
-                    index < hotCharts.length - 1 && {
-                      borderBottomWidth: StyleSheet.hairlineWidth,
-                      borderBottomColor: colors.separator,
-                    },
-                  ]}
+                  style={styles.chartRow}
                 >
                   <Text allowFontScaling style={[styles.rank, { color: colors.accentText }]}>
                     {index + 1}
                   </Text>
                   <SafeCoverImage
                     uri={item.coverUrl}
+                    sizeHint="thumb"
                     style={styles.chartCover}
                     iconSize={20}
                     iconName="flame-outline"

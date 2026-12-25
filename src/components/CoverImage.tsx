@@ -23,7 +23,8 @@ import { resolveWebDownloadUri } from '../platform/webDownloadStore';
 export { buildCoverCandidates, normalizeCoverUri };
 
 const FRAGILE_LOAD_TIMEOUT_MS = 3500;
-const DIRECT_CDN_LOAD_TIMEOUT_MS = 8500;
+const DIRECT_CDN_LOAD_TIMEOUT_MS = 10000;
+const MAX_DIRECT_CDN_RETRIES = 2;
 
 export interface CoverImageProps {
   uri?: string | null;
@@ -67,6 +68,7 @@ export const CoverImage = React.memo(function CoverImage({
   );
   const candidatesKey = candidates.join('|');
   const [index, setIndex] = useState(0);
+  const [retryCount, setRetryCount] = useState(0);
   const loadedUriRef = useRef<string | null>(null);
   const failedNotifiedKeyRef = useRef<string | null>(null);
 
@@ -74,18 +76,34 @@ export const CoverImage = React.memo(function CoverImage({
     loadedUriRef.current = null;
     failedNotifiedKeyRef.current = null;
     setIndex(0);
+    setRetryCount(0);
   }, [candidatesKey]);
 
   const activeUri = candidates[index];
 
+  // Auto-retry transient Fresco/OkHttp bursts on major direct CDNs before giving up to placeholder.
   useEffect(() => {
     if (activeUri) return;
-    if (candidates.length === 0 || !uri) return;
-    if (!onAllFailed) return;
+    if (candidates.length === 0) return;
+    const primaryCandidate = candidates[0];
+    if (
+      retryCount < MAX_DIRECT_CDN_RETRIES &&
+      primaryCandidate &&
+      isMajorDirectCoverHost(primaryCandidate)
+    ) {
+      const delayMs = retryCount === 0 ? 1200 : 2600;
+      const timer = setTimeout(() => {
+        loadedUriRef.current = null;
+        setRetryCount((prev) => prev + 1);
+        setIndex(0);
+      }, delayMs);
+      return () => clearTimeout(timer);
+    }
+    if (!uri || !onAllFailed) return;
     if (failedNotifiedKeyRef.current === candidatesKey) return;
     failedNotifiedKeyRef.current = candidatesKey;
     onAllFailed(uri);
-  }, [activeUri, candidates.length, candidatesKey, onAllFailed, uri]);
+  }, [activeUri, candidates, candidatesKey, onAllFailed, retryCount, uri]);
 
   useEffect(() => {
     if (!activeUri) return;
@@ -113,7 +131,7 @@ export const CoverImage = React.memo(function CoverImage({
   if (activeUri) {
     return (
       <Image
-        key={activeUri}
+        key={`${activeUri}#r${retryCount}`}
         source={{ uri: activeUri }}
         resizeMethod="resize"
         fadeDuration={0}

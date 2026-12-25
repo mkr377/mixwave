@@ -155,6 +155,10 @@ export function buildCoverCandidates(
       }
     }
     pushUnique(value);
+    // Kuwo older tracks occasionally serve only the original 120px cover while 240/500 404.
+    if (/^https?:\/\/[^/]+\.kuwo\.cn\/star\/albumcover\/500\//i.test(value)) {
+      pushUnique(value.replace(/\/star\/albumcover\/500\//i, '/star/albumcover/120/'));
+    }
   };
 
   for (const item of orderedRaw) {

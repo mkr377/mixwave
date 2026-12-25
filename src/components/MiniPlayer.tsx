@@ -90,6 +90,12 @@ function releaseSharedVinylSpin(nowMs = Date.now()): number {
   return current;
 }
 
+function resetSharedVinylClock(): void {
+  sharedVinylClock.baseFraction = 0;
+  sharedVinylClock.runningSinceMs = null;
+  sharedVinylClock.activeSpinners = 0;
+}
+
 function findLibraryCover(
   track: UnifiedTrack | null | undefined,
   favorites: UnifiedTrack[],
@@ -193,6 +199,11 @@ export interface MiniPlayerProps {
   hidden?: boolean;
   /** True when hosted inside mobile AuraPlayerHost for shared-element & boundary morphing. */
   auraHosted?: boolean;
+  /**
+   * When true (Aura player expanded or morphing), pause vinyl spin and park the disc
+   * at 0deg so the upright (0deg) flying cover lands into the capsule with zero flash.
+   */
+  parkVinylAtZero?: boolean;
   /** Optional override invoked instead of router.push('/player') when tapped. */
   onOpenPlayer?: () => void;
   /** Reports measured floating card height so external shadow matches exactly. */
@@ -255,11 +266,67 @@ const MiniPlayerProgressBar = React.memo(function MiniPlayerProgressBar({
   );
 });
 
+/**
+ * Isolated memoized spinning vinyl disc so parent MiniPlayer re-renders
+ * (e.g. Aura expand/collapse state updates or blurActive flips) never recreate
+ * the AnimatedProps node and overwrite the live native rotation with stale JS 0deg.
+ */
+const CapsuleVinylDisc = React.memo(function CapsuleVinylDisc({
+  auraHosted,
+  vinylRotatorStyle,
+  coverUri,
+  fallbackCoverUris,
+}: {
+  auraHosted: boolean;
+  vinylRotatorStyle: StyleProp<ViewStyle>;
+  coverUri?: string;
+  fallbackCoverUris: Array<string | undefined>;
+}): React.ReactElement {
+  return (
+    <View
+      nativeID={auraHosted ? 'mixwave-aura-mini-cover' : undefined}
+      collapsable={false}
+      pointerEvents="none"
+      style={styles.vinylAnchor}
+    >
+      <Animated.View
+        nativeID={auraHosted ? 'mixwave-aura-mini-vinyl-rotator' : undefined}
+        collapsable={false}
+        pointerEvents="none"
+        style={vinylRotatorStyle}
+      >
+        <View pointerEvents="none" style={styles.vinylDisc}>
+          <View pointerEvents="none" style={styles.vinylGroove}>
+            <View
+              nativeID={auraHosted ? 'mixwave-aura-mini-cover-visual' : undefined}
+              collapsable={false}
+              pointerEvents="none"
+              style={styles.vinylCover}
+            >
+              <CoverImage
+                uri={coverUri}
+                fallbackUris={fallbackCoverUris}
+                sizeHint="thumb"
+                style={styles.vinylCover}
+                fallbackIcon="musical-notes"
+                fallbackIconSize={16}
+                fallbackIconColor="rgba(255, 255, 255, 0.75)"
+              />
+            </View>
+          </View>
+          <View pointerEvents="none" style={styles.vinylSpindle} />
+        </View>
+      </Animated.View>
+    </View>
+  );
+});
+
 export function MiniPlayer({
   style,
   blurActive = true,
   hidden = false,
   auraHosted = false,
+  parkVinylAtZero = false,
   onOpenPlayer,
   onSurfaceHeightChange,
   onMetaWidthChange,
@@ -287,9 +354,28 @@ export function MiniPlayer({
     spinValueRef.current = new Animated.Value(getSharedVinylFraction());
   }
   const spinValue = spinValueRef.current;
+  const mountedRef = useRef(true);
+  const parkReapplyRafRef = useRef<number | null>(null);
+  const [vinylParkFlushSeq, setVinylParkFlushSeq] = useState(0);
   const lastOpenPlayerAtRef = useRef(0);
   const swipeX = useRef(new Animated.Value(0)).current;
   const [optimisticTrack, setOptimisticTrack] = useState<UnifiedTrack | null>(null);
+  const vinylRotatorStyle = useMemo(
+    () => [
+      styles.vinylRotator,
+      {
+        transform: [
+          {
+            rotate: spinValue.interpolate({
+              inputRange: [0, 1],
+              outputRange: ['0deg', '360deg'],
+            }),
+          },
+        ],
+      },
+    ],
+    [spinValue],
+  );
   const optimisticTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const prevTrackRef = useRef<UnifiedTrack | null>(null);
   const nextTrackRef = useRef<UnifiedTrack | null>(null);
@@ -533,13 +619,68 @@ export function MiniPlayer({
   }, []);
 
   const hasTrack = Boolean(track);
+  const parkVinylAtZeroRef = useRef(parkVinylAtZero);
+  parkVinylAtZeroRef.current = parkVinylAtZero;
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (parkReapplyRafRef.current !== null) {
+        cancelAnimationFrame(parkReapplyRafRef.current);
+        parkReapplyRafRef.current = null;
+      }
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    const flushAndroidAnimatedQueue = () => {
+      if (Platform.OS === 'android' && mountedRef.current) {
+        setVinylParkFlushSeq((n) => (n + 1) % 100000);
+      }
+    };
+
+    const enforceParkedZero = () => {
+      if (!parkVinylAtZeroRef.current) return;
+      resetSharedVinylClock();
+      spinValue.setValue(0);
+      if (Platform.OS !== 'web') {
+        // A 0ms native timing runs unbatched on Android Fabric and fires Animation.js's
+        // completion callback with { finished: true, value: 0 }, flushing rotate: 0deg
+        // into the Fabric C++ ShadowNode (clearing any stale paused angle like 120deg).
+        Animated.timing(spinValue, {
+          toValue: 0,
+          duration: 0,
+          easing: Easing.linear,
+          useNativeDriver: true,
+        }).start();
+      }
+      flushAndroidAnimatedQueue();
+    };
+
+    if (parkVinylAtZero) {
+      resetSharedVinylClock();
+      // Passing a callback to stopAnimation acts as a native round-trip barrier
+      // (NativeAnimatedAPI.getValue queued after stopAnimation), guaranteeing 0deg
+      // is re-applied after any in-flight native animation teardown callback.
+      spinValue.stopAnimation(() => {
+        enforceParkedZero();
+      });
+      enforceParkedZero();
+      const rafId = requestAnimationFrame(() => {
+        enforceParkedZero();
+      });
+      return () => {
+        cancelAnimationFrame(rafId);
+      };
+    }
+
     const shouldSpin = isCapsule && hasTrack && isPlaying && !hidden && isAppActive;
     if (!shouldSpin) {
       spinValue.stopAnimation();
       spinValue.setValue(getSharedVinylFraction());
-      return;
+      flushAndroidAnimatedQueue();
+      return undefined;
     }
 
     let cancelled = false;
@@ -558,7 +699,31 @@ export function MiniPlayer({
         easing: Easing.linear,
         useNativeDriver,
       }).start(({ finished }) => {
-        if (!finished || cancelled) return;
+        if (!finished) {
+          // RN 0.76 Animation.__startNativeAnimation synchronously overwrites
+          // spinValue._value with the pre-stop angle and calls AnimatedProps.update()
+          // immediately AFTER this callback returns. Re-assert 0deg on a microtask
+          // and next animation frame so the late callback never resurrects the old angle.
+          if (parkVinylAtZeroRef.current) {
+            const reapplyZero = () => {
+              enforceParkedZero();
+            };
+            if (typeof queueMicrotask === 'function') {
+              queueMicrotask(reapplyZero);
+            } else {
+              Promise.resolve().then(reapplyZero);
+            }
+            if (parkReapplyRafRef.current !== null) {
+              cancelAnimationFrame(parkReapplyRafRef.current);
+            }
+            parkReapplyRafRef.current = requestAnimationFrame(() => {
+              parkReapplyRafRef.current = null;
+              reapplyZero();
+            });
+          }
+          return;
+        }
+        if (cancelled) return;
         startCycle(0);
       });
     };
@@ -569,9 +734,11 @@ export function MiniPlayer({
       cancelled = true;
       const stoppedFraction = releaseSharedVinylSpin();
       spinValue.stopAnimation();
-      spinValue.setValue(stoppedFraction);
+      if (!parkVinylAtZeroRef.current) {
+        spinValue.setValue(stoppedFraction);
+      }
     };
-  }, [hasTrack, hidden, isAppActive, isCapsule, isPlaying, spinValue]);
+  }, [hasTrack, hidden, isAppActive, isCapsule, isPlaying, parkVinylAtZero, spinValue]);
 
   if (!displayTrack) return null;
 
@@ -593,11 +760,6 @@ export function MiniPlayer({
         : displayedVolume <= 0.7
           ? 'volume-medium-outline'
           : 'volume-high-outline';
-
-  const vinylRotate = spinValue.interpolate({
-    inputRange: [0, 1],
-    outputRange: ['0deg', '360deg'],
-  });
 
   const renderCapsuleTextSlide = (
     item: UnifiedTrack,
@@ -692,7 +854,14 @@ export function MiniPlayer({
   };
 
   const cardContent = isCapsule ? (
-        <View style={styles.capsuleWrap}>
+        <View
+          style={styles.capsuleWrap}
+          testID={
+            auraHosted && isAndroid
+              ? `mixwave-aura-capsule-flush-${vinylParkFlushSeq}`
+              : undefined
+          }
+        >
           <View style={styles.capsuleRow}>
             <View
               style={styles.swipeGestureArea}
@@ -709,42 +878,12 @@ export function MiniPlayer({
                   pressed ? styles.pressedFeedback : null,
                 ]}
               >
-                <View
-                  nativeID={auraHosted ? 'mixwave-aura-mini-cover' : undefined}
-                  collapsable={false}
-                  pointerEvents="none"
-                  style={styles.vinylAnchor}
-                >
-                  <Animated.View
-                    pointerEvents="none"
-                    style={[
-                      styles.vinylRotator,
-                      { transform: [{ rotate: vinylRotate }] },
-                    ]}
-                  >
-                    <View pointerEvents="none" style={styles.vinylDisc}>
-                      <View pointerEvents="none" style={styles.vinylGroove}>
-                        <View
-                          nativeID={auraHosted ? 'mixwave-aura-mini-cover-visual' : undefined}
-                          collapsable={false}
-                          pointerEvents="none"
-                          style={styles.vinylCover}
-                        >
-                          <CoverImage
-                            uri={coverUri}
-                            fallbackUris={fallbackCoverUris}
-                            sizeHint="thumb"
-                            style={styles.vinylCover}
-                            fallbackIcon="musical-notes"
-                            fallbackIconSize={16}
-                            fallbackIconColor="rgba(255, 255, 255, 0.75)"
-                          />
-                        </View>
-                      </View>
-                      <View pointerEvents="none" style={styles.vinylSpindle} />
-                    </View>
-                  </Animated.View>
-                </View>
+                <CapsuleVinylDisc
+                  auraHosted={auraHosted}
+                  vinylRotatorStyle={vinylRotatorStyle}
+                  coverUri={coverUri}
+                  fallbackCoverUris={fallbackCoverUris}
+                />
 
                 <View
                   pointerEvents="none"

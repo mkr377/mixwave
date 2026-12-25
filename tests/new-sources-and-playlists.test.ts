@@ -560,4 +560,210 @@ describe('External playlist importer (Netease, QQ Music, Kuwo) and first-play re
     expect(engine.getState().currentTrack?.meta.coverUrl).toBe('https://cover/a.jpg');
     expect(onFailed).toHaveBeenCalledTimes(2);
   });
+
+  it('notifies and skips unplayable tracks in sequential and shuffle modes without looping forever', async () => {
+    const loadedUris: string[] = [];
+    const backend: AudioPlaybackBackend = {
+      async load(uri) {
+        loadedUris.push(uri);
+      },
+      async play() {},
+      async pause() {},
+      async seekTo() {},
+      async unload() {},
+    };
+
+    const makePlayable = (id: string, title: string) => ({
+      canonicalKey: `ok|${id}`,
+      meta: { title, artists: ['歌手'], durationMs: 200_000 },
+      primaryBinding: {
+        providerId: 'kuwo',
+        sourceTrackId: id,
+        quality: '320k' as const,
+        playUrl: `https://cdn/${id}.mp3`,
+      },
+      bindings: [
+        {
+          providerId: 'kuwo',
+          sourceTrackId: id,
+          quality: '320k' as const,
+          playUrl: `https://cdn/${id}.mp3`,
+        },
+      ],
+    });
+    const makeUnplayable = (id: string, title: string) => ({
+      canonicalKey: `missing|${id}`,
+      meta: { title, artists: ['歌手'], durationMs: 200_000 },
+      primaryBinding: {
+        providerId: 'imported',
+        sourceTrackId: id,
+        quality: '320k' as const,
+      },
+      bindings: [
+        {
+          providerId: 'imported',
+          sourceTrackId: id,
+          quality: '320k' as const,
+        },
+      ],
+    });
+
+    const a = makePlayable('a', '曲目A');
+    const bad1 = makeUnplayable('b1', '无音源1');
+    const bad2 = makeUnplayable('b2', '无音源2');
+    const c = makePlayable('c', '曲目C');
+
+    const onFailed = vi.fn();
+    const engine = new AudioPlayerEngine({
+      backend,
+      fallbackResolver: new FallbackResolver({
+        health: new SourceHealthTracker(),
+        validator: new PlaybackValidator({ now: () => 10_000 }),
+        now: () => 10_000,
+      }),
+      now: () => 10_000,
+      random: () => 0,
+      onPlaybackFailed: onFailed,
+    });
+
+    // Sequential: A -> bad1 -> bad2 -> C
+    engine.setLoopMode('list');
+    engine.setQueue([a, bad1, bad2, c], 0, false);
+    await engine.playIndex(0);
+    expect(engine.getState().currentTrack?.canonicalKey).toBe(a.canonicalKey);
+
+    await engine.next();
+    expect(engine.getState().currentTrack?.canonicalKey).toBe(c.canonicalKey);
+    expect(engine.getState().isPlaying).toBe(true);
+    expect(onFailed).toHaveBeenCalledTimes(2);
+    expect(onFailed.mock.calls[0][0].canonicalKey).toBe(bad1.canonicalKey);
+    expect(onFailed.mock.calls[0][2]).toEqual({ willSkipNext: true });
+    expect(onFailed.mock.calls[1][0].canonicalKey).toBe(bad2.canonicalKey);
+    expect(onFailed.mock.calls[1][2]).toEqual({ willSkipNext: true });
+
+    // Previous from C skips bad2 and bad1 to reach A
+    onFailed.mockClear();
+    await engine.previous({ forcePreviousTrack: true });
+    expect(engine.getState().currentTrack?.canonicalKey).toBe(a.canonicalKey);
+    expect(onFailed).toHaveBeenCalledTimes(2);
+
+    // Shuffle mode: picks an unplayable track first (random=0 -> index 1), notifies and skips to C
+    onFailed.mockClear();
+    engine.setLoopMode('shuffle');
+    await engine.next();
+    expect(engine.getState().currentTrack?.canonicalKey).toBe(c.canonicalKey);
+    expect(onFailed).toHaveBeenCalled();
+    expect(onFailed.mock.calls[0][2]).toEqual({ willSkipNext: true });
+
+    // All unplayable queue: attempts each track once, notifies, and stops safely without infinite loop
+    const allBadFailed = vi.fn();
+    const allBadEngine = new AudioPlayerEngine({
+      backend,
+      fallbackResolver: new FallbackResolver({
+        health: new SourceHealthTracker(),
+        validator: new PlaybackValidator({ now: () => 10_000 }),
+        now: () => 10_000,
+      }),
+      now: () => 10_000,
+      onPlaybackFailed: allBadFailed,
+    });
+    allBadEngine.setQueue([bad1, bad2], 0, false);
+    await allBadEngine.playIndex(0);
+    expect(allBadEngine.getState().isPlaying).toBe(false);
+    expect(allBadFailed).toHaveBeenCalledTimes(2);
+    expect(allBadFailed.mock.calls[0][2]).toEqual({ willSkipNext: true });
+    expect(allBadFailed.mock.calls[1][2]).toEqual({ willSkipNext: false });
+    expect(loadedUris.length).toBeGreaterThanOrEqual(4);
+  });
+
+  it('does not let an unplayable track trip the provider circuit breaker and falsely skip the next playable track', async () => {
+    const backend: AudioPlaybackBackend = {
+      async load() {},
+      async play() {},
+      async pause() {},
+      async seekTo() {},
+      async unload() {},
+    };
+    const fetchMock = vi.fn(async (url: string | URL | Request) => {
+      const href = String(url);
+      if (href.includes('/b.mp3')) {
+        return new Response(null, { status: 404 });
+      }
+      return new Response(null, {
+        status: 200,
+        headers: {
+          'content-type': 'audio/mpeg',
+          'content-length': '4200000',
+        },
+      });
+    });
+
+    const makeTrack = (id: string, title: string) => ({
+      canonicalKey: `kuwo|${id}`,
+      meta: { title, artists: ['歌手'], durationMs: 210_000 },
+      primaryBinding: {
+        providerId: 'kuwo',
+        sourceTrackId: id,
+        quality: '320k' as const,
+        playUrl: `https://cdn/${id}.mp3`,
+      },
+      bindings: [
+        {
+          providerId: 'kuwo',
+          sourceTrackId: id,
+          quality: '320k' as const,
+          playUrl: `https://cdn/${id}.mp3`,
+        },
+      ],
+    });
+
+    const a = makeTrack('a', 'A');
+    const b = makeTrack('b', 'B');
+    const c = makeTrack('c', 'C');
+    const d = makeTrack('d', 'D');
+
+    const health = new SourceHealthTracker();
+    const onFailed = vi.fn();
+    const engine = new AudioPlayerEngine({
+      backend,
+      fallbackResolver: new FallbackResolver({
+        health,
+        validator: new PlaybackValidator({
+          now: () => 10_000,
+          fetchImpl: fetchMock as unknown as typeof fetch,
+        }),
+        now: () => 10_000,
+      }),
+      now: () => 10_000,
+      onPlaybackFailed: onFailed,
+    });
+
+    engine.setLoopMode('list');
+    engine.setQueue([a, b, c, d], 0, false);
+
+    // Repeat A -> next (skips B -> plays C) -> back to A -> next (must still play C, never skip C to D)
+    for (let round = 0; round < 5; round += 1) {
+      await engine.playIndex(0);
+      expect(engine.getState().currentTrack?.canonicalKey).toBe(a.canonicalKey);
+
+      onFailed.mockClear();
+      await engine.next();
+      expect(engine.getState().currentTrack?.canonicalKey).toBe(c.canonicalKey);
+      expect(onFailed).toHaveBeenCalledTimes(1);
+      expect(onFailed.mock.calls[0][0].canonicalKey).toBe(b.canonicalKey);
+    }
+
+    // Even if the provider circuit is explicitly open, C's own playable binding must still succeed.
+    health.recordFailure('kuwo');
+    health.recordFailure('kuwo');
+    health.recordFailure('kuwo');
+    expect(health.isAvailable('kuwo')).toBe(false);
+
+    await engine.playIndex(0);
+    onFailed.mockClear();
+    await engine.next();
+    expect(engine.getState().currentTrack?.canonicalKey).toBe(c.canonicalKey);
+    expect(onFailed).toHaveBeenCalledTimes(1);
+    expect(onFailed.mock.calls[0][0].canonicalKey).toBe(b.canonicalKey);
+  });
 });

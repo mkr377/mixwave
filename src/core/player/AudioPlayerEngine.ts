@@ -33,6 +33,11 @@ export interface PlayerEngineState {
   error?: string;
 }
 
+export interface PlaybackFailureContext {
+  /** Whether the engine is automatically skipping to another track in the queue. */
+  willSkipNext: boolean;
+}
+
 export interface AudioPlayerEngineOptions {
   backend: AudioPlaybackBackend;
   fallbackResolver?: FallbackResolver;
@@ -42,7 +47,11 @@ export interface AudioPlayerEngineOptions {
   onStateChange?: (state: PlayerEngineState) => void;
   onTrackUpdated?: (track: UnifiedTrack) => void;
   onPlaybackStarted?: (track: UnifiedTrack) => void;
-  onPlaybackFailed?: (track: UnifiedTrack, message: string) => void;
+  onPlaybackFailed?: (
+    track: UnifiedTrack,
+    message: string,
+    context?: PlaybackFailureContext,
+  ) => void;
 }
 
 /**
@@ -58,7 +67,11 @@ export class AudioPlayerEngine {
   private readonly onStateChange?: (state: PlayerEngineState) => void;
   private readonly onTrackUpdated?: (track: UnifiedTrack) => void;
   private readonly onPlaybackStarted?: (track: UnifiedTrack) => void;
-  private readonly onPlaybackFailed?: (track: UnifiedTrack, message: string) => void;
+  private readonly onPlaybackFailed?: (
+    track: UnifiedTrack,
+    message: string,
+    context?: PlaybackFailureContext,
+  ) => void;
 
   private state: PlayerEngineState = {
     queue: [],
@@ -312,34 +325,66 @@ export class AudioPlayerEngine {
     await this.playCandidate(track, [...this.state.queue], this.state.currentIndex);
   }
 
-  private async playCandidate(
+  private pickSkipCandidateIndex(
+    queue: UnifiedTrack[],
+    failedIndex: number,
+    attempted: Set<number>,
+    direction: 'next' | 'previous',
+    auto: boolean,
+    originKey?: string,
+  ): number | null {
+    const len = queue.length;
+    if (len <= 1) return null;
+
+    if (this.state.shuffle) {
+      const remaining: number[] = [];
+      for (let i = 0; i < len; i += 1) {
+        if (!attempted.has(i)) remaining.push(i);
+      }
+      if (remaining.length === 0) return null;
+      const nonOrigin = originKey
+        ? remaining.filter((i) => queue[i]?.canonicalKey !== originKey)
+        : remaining;
+      if (nonOrigin.length > 0) {
+        return nonOrigin[Math.floor(this.random() * nonOrigin.length)];
+      }
+      if (auto && this.state.repeatMode !== 'off') {
+        return remaining[Math.floor(this.random() * remaining.length)];
+      }
+      return null;
+    }
+
+    const step = direction === 'previous' ? -1 : 1;
+    const allowWrap = !(direction === 'next' && auto && this.state.repeatMode === 'off');
+    for (let offset = 1; offset < len; offset += 1) {
+      const raw = failedIndex + offset * step;
+      if (!allowWrap && (raw < 0 || raw >= len)) {
+        return null;
+      }
+      const candidate = ((raw % len) + len) % len;
+      if (attempted.has(candidate)) continue;
+      if (
+        originKey &&
+        queue[candidate]?.canonicalKey === originKey &&
+        !(auto && this.state.repeatMode !== 'off')
+      ) {
+        continue;
+      }
+      return candidate;
+    }
+    return null;
+  }
+
+  private async resolveAndStartTrack(
     track: UnifiedTrack,
     targetQueue: UnifiedTrack[],
     targetIndex: number,
-  ): Promise<void> {
-    const generation = ++this.loadGeneration;
-    const rollback = this.captureRollbackSnapshot();
-    this.setState({ isLoading: true, error: undefined });
-    void this.backend.beginTransitionKeepAlive?.().catch(() => undefined);
-
-    const failAndRollback = (message: string) => {
-      if (generation !== this.loadGeneration) return;
-      void this.backend.endTransitionKeepAlive?.().catch(() => undefined);
-      this.loaded = rollback.loaded;
-      this.upcomingShuffleIndex = null;
-      this.setState({
-        ...rollback.state,
-        isLoading: false,
-        error: message,
-      });
-      this.onPlaybackFailed?.(track, message);
-    };
-
+    generation: number,
+  ): Promise<{ ok: true } | { ok: false; aborted?: boolean; message: string }> {
     if (!this.resolver) {
       const uri = track.primaryBinding.playUrl;
       if (!uri) {
-        failAndRollback('未找到可用播放链接');
-        return;
+        return { ok: false, message: '未找到可用播放链接' };
       }
       try {
         await this.backend.load(uri, {
@@ -347,9 +392,9 @@ export class AudioPlayerEngine {
           artist: track.meta.artists.join(' / '),
           headers: uri.startsWith('http') ? track.primaryBinding.playHeaders : undefined,
         });
-        if (generation !== this.loadGeneration) return;
+        if (generation !== this.loadGeneration) return { ok: false, aborted: true, message: '' };
         await this.backend.play();
-        if (generation !== this.loadGeneration) return;
+        if (generation !== this.loadGeneration) return { ok: false, aborted: true, message: '' };
         this.loaded = true;
         this.setState({
           queue: targetQueue,
@@ -364,18 +409,20 @@ export class AudioPlayerEngine {
           error: undefined,
         });
         this.onPlaybackStarted?.(track);
+        return { ok: true };
       } catch (err) {
-        failAndRollback(err instanceof Error ? err.message : String(err));
+        if (generation !== this.loadGeneration) return { ok: false, aborted: true, message: '' };
+        return { ok: false, message: err instanceof Error ? err.message : String(err) };
       }
-      return;
     }
 
     let skipLocal = false;
     let result = await this.resolver.resolvePlayback(track, { now: this.now(), skipLocal });
+    if (generation !== this.loadGeneration) return { ok: false, aborted: true, message: '' };
     let attempts = 0;
 
     while (result.ok && (result.localUri !== undefined || result.playUrl !== undefined)) {
-      if (generation !== this.loadGeneration) return;
+      if (generation !== this.loadGeneration) return { ok: false, aborted: true, message: '' };
       const resolvedTrack = result.track;
       const updatedQueue = [...targetQueue];
       if (targetIndex >= 0 && targetIndex < updatedQueue.length) {
@@ -390,9 +437,9 @@ export class AudioPlayerEngine {
           artist: resolvedTrack.meta.artists.join(' / '),
           headers: result.origin === 'local' ? undefined : result.binding?.playHeaders,
         });
-        if (generation !== this.loadGeneration) return;
+        if (generation !== this.loadGeneration) return { ok: false, aborted: true, message: '' };
         await this.backend.play();
-        if (generation !== this.loadGeneration) return;
+        if (generation !== this.loadGeneration) return { ok: false, aborted: true, message: '' };
         this.loaded = true;
         this.setState({
           queue: updatedQueue,
@@ -409,12 +456,12 @@ export class AudioPlayerEngine {
         });
         this.onTrackUpdated?.(resolvedTrack);
         this.onPlaybackStarted?.(resolvedTrack);
-        return;
+        return { ok: true };
       } catch (err) {
+        if (generation !== this.loadGeneration) return { ok: false, aborted: true, message: '' };
         const message = err instanceof Error ? err.message : String(err);
         if (attempts >= this.maxFallbackAttempts) {
-          failAndRollback(message);
-          return;
+          return { ok: false, message };
         }
         attempts += 1;
         if (result.origin === 'local' || !result.binding) {
@@ -431,11 +478,83 @@ export class AudioPlayerEngine {
             { now: this.now(), skipLocal },
           );
         }
-        if (generation !== this.loadGeneration) return;
+        if (generation !== this.loadGeneration) return { ok: false, aborted: true, message: '' };
       }
     }
 
-    failAndRollback(result.message ?? '未找到可用播放资源');
+    return { ok: false, message: result.message ?? '未找到可用播放资源' };
+  }
+
+  private async playCandidate(
+    track: UnifiedTrack,
+    targetQueue: UnifiedTrack[],
+    targetIndex: number,
+    options: {
+      direction?: 'next' | 'previous';
+      auto?: boolean;
+      attemptedIndices?: Set<number>;
+    } = {},
+  ): Promise<void> {
+    const generation = ++this.loadGeneration;
+    const rollback = this.captureRollbackSnapshot();
+    const direction = options.direction ?? 'next';
+    const auto = options.auto ?? false;
+    const originKey = rollback.loaded ? rollback.state.currentTrack?.canonicalKey : undefined;
+    const attempted = new Set<number>(options.attemptedIndices ?? []);
+
+    this.setState({ isLoading: true, error: undefined });
+    void this.backend.beginTransitionKeepAlive?.().catch(() => undefined);
+
+    let activeTrack = track;
+    let activeIndex = targetIndex;
+
+    while (true) {
+      if (activeIndex >= 0 && activeIndex < targetQueue.length) {
+        attempted.add(activeIndex);
+      }
+      const outcome = await this.resolveAndStartTrack(
+        activeTrack,
+        targetQueue,
+        activeIndex,
+        generation,
+      );
+      if (outcome.ok) {
+        return;
+      }
+      if (outcome.aborted || generation !== this.loadGeneration) {
+        return;
+      }
+
+      const nextIndex = this.pickSkipCandidateIndex(
+        targetQueue,
+        activeIndex,
+        attempted,
+        direction,
+        auto,
+        originKey,
+      );
+
+      if (nextIndex !== null && targetQueue[nextIndex]) {
+        this.upcomingShuffleIndex = null;
+        this.onPlaybackFailed?.(activeTrack, outcome.message, { willSkipNext: true });
+        if (generation !== this.loadGeneration) return;
+        activeIndex = nextIndex;
+        activeTrack = targetQueue[nextIndex];
+        continue;
+      }
+
+      void this.backend.endTransitionKeepAlive?.().catch(() => undefined);
+      this.loaded = rollback.loaded;
+      this.upcomingShuffleIndex = null;
+      this.setState({
+        ...rollback.state,
+        isLoading: false,
+        isPlaying: auto ? false : rollback.state.isPlaying,
+        error: outcome.message,
+      });
+      this.onPlaybackFailed?.(activeTrack, outcome.message, { willSkipNext: false });
+      return;
+    }
   }
 
   async play(): Promise<void> {
@@ -497,7 +616,23 @@ export class AudioPlayerEngine {
       this.setState({ isPlaying: false, positionMs: 0 });
       return;
     }
-    await this.playIndex(nextIndex);
+    const targetTrack = queue[nextIndex];
+    if (!targetTrack) return;
+    if (
+      this.loaded &&
+      !this.state.error &&
+      this.state.currentTrack?.canonicalKey === targetTrack.canonicalKey
+    ) {
+      this.setState({ currentIndex: nextIndex });
+      if (!this.state.isPlaying) {
+        await this.play();
+      }
+      return;
+    }
+    await this.playCandidate(targetTrack, [...queue], nextIndex, {
+      direction: 'next',
+      auto,
+    });
   }
 
   async previous(options: { forcePreviousTrack?: boolean } = {}): Promise<void> {
@@ -509,7 +644,23 @@ export class AudioPlayerEngine {
       return;
     }
     const prevIndex = currentIndex <= 0 ? queue.length - 1 : currentIndex - 1;
-    await this.playIndex(prevIndex);
+    const targetTrack = queue[prevIndex];
+    if (!targetTrack) return;
+    if (
+      this.loaded &&
+      !this.state.error &&
+      this.state.currentTrack?.canonicalKey === targetTrack.canonicalKey
+    ) {
+      this.setState({ currentIndex: prevIndex });
+      if (!this.state.isPlaying) {
+        await this.play();
+      }
+      return;
+    }
+    await this.playCandidate(targetTrack, [...queue], prevIndex, {
+      direction: 'previous',
+      auto: false,
+    });
   }
 
   setRepeatMode(mode: RepeatMode): void {
@@ -698,21 +849,48 @@ export class AudioPlayerEngine {
       'decode_error',
       { now: this.now() },
     );
-    if (!result.ok) {
-      const msg = result.message ?? error.message;
+    const skipAfterBackendError = async (failedTrack: UnifiedTrack, msg: string) => {
+      const queue = [...this.state.queue];
+      const failedIndex = this.state.currentIndex;
+      const attempted = new Set<number>();
+      if (failedIndex >= 0 && failedIndex < queue.length) {
+        attempted.add(failedIndex);
+      }
+      const nextIndex = this.pickSkipCandidateIndex(
+        queue,
+        failedIndex,
+        attempted,
+        'next',
+        true,
+        failedTrack.canonicalKey,
+      );
+      if (nextIndex !== null && queue[nextIndex]) {
+        this.upcomingShuffleIndex = null;
+        this.onPlaybackFailed?.(failedTrack, msg, { willSkipNext: true });
+        await this.playCandidate(queue[nextIndex], queue, nextIndex, {
+          direction: 'next',
+          auto: true,
+          attemptedIndices: attempted,
+        });
+        return;
+      }
       this.setState({
         isLoading: false,
         isPlaying: false,
         error: msg,
       });
-      this.onPlaybackFailed?.(track, msg);
+      this.onPlaybackFailed?.(failedTrack, msg, { willSkipNext: false });
+    };
+
+    if (!result.ok) {
+      const msg = result.message ?? error.message;
+      await skipAfterBackendError(track, msg);
       return;
     }
     this.updateTrackInQueue(result.track);
     const uri = result.localUri ?? result.playUrl;
     if (!uri) {
-      this.setState({ isLoading: false, error: error.message });
-      this.onPlaybackFailed?.(track, error.message);
+      await skipAfterBackendError(track, error.message);
       return;
     }
     const generation = this.loadGeneration;
@@ -740,8 +918,7 @@ export class AudioPlayerEngine {
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.setState({ isLoading: false, isPlaying: false, error: msg });
-      this.onPlaybackFailed?.(result.track, msg);
+      await skipAfterBackendError(result.track, msg);
     }
   }
 

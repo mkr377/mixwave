@@ -245,6 +245,9 @@ const MINIMAL_PBXPROJ = `// !$*UTF8*$!
     expect(auraSrc).toContain('UIViewPropertyAnimator');
     expect(auraSrc).toContain('didBecomeActiveNotification');
     expect(miniPlayerSrc).toContain('vinylRotator');
+    expect(miniPlayerSrc).toContain('CapsuleVinylDisc');
+    expect(miniPlayerSrc).toContain('parkVinylAtZero');
+    expect(auraHostSrc).toContain('parkVinylAtZero');
     expect(miniPlayerSrc).toContain('auraHostedSurfaceIOS');
     expect(miniPlayerSrc).toContain("left: '-100%'");
     expect(miniPlayerSrc).toContain("left: '100%'");

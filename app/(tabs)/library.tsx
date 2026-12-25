@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  InteractionManager,
   Keyboard,
   Modal,
   Platform,
@@ -43,6 +44,7 @@ import {
   enrichMissingTrackCovers,
   needsCoverEnrichment,
 } from '../../src/services/coverEnrichService';
+import { prefetchCoverRgb } from '../../src/utils/coverColorExtractor';
 import { isUnreliableCoverUrl } from '../../src/utils/coverUrl';
 
 const IMPORT_PLATFORMS: Array<{ key: PlaylistPlatformInput; label: string }> = [
@@ -578,6 +580,49 @@ export default function LibraryScreen(): React.ReactElement {
     }
     return out;
   }, [downloadRecords, libraryCoverMap]);
+
+  const firstDownloadCovers = useMemo(() => {
+    for (const record of downloadRecords) {
+      const covers = getDownloadCovers(record);
+      if (covers.length > 0) return covers;
+    }
+    return [];
+  }, [downloadRecords, libraryCoverMap]);
+
+  // Pre-warm ambient palette colors for all mobile library-detail entries so
+  // navigating into Downloads / Favorites / Recent / Playlists renders the final
+  // tinted canvas synchronously on frame 0 without a post-transition color jump.
+  useEffect(() => {
+    if (isDesktop) return;
+    const task = InteractionManager.runAfterInteractions(() => {
+      if (firstDownloadCovers.length > 0) {
+        prefetchCoverRgb(firstDownloadCovers[0], firstDownloadCovers.slice(1));
+      }
+      const favHero = favoritesCoverUrl ?? favoritesCoverCandidates[0];
+      if (favHero) {
+        prefetchCoverRgb(favHero);
+      }
+      if (recentCoverCandidates[0]) {
+        prefetchCoverRgb(recentCoverCandidates[0]);
+      }
+      for (const playlist of playlists.slice(0, 15)) {
+        const cover = playlist.coverUrl ?? collectTrackCovers(playlist.tracks, 1)[0];
+        if (cover) {
+          prefetchCoverRgb(cover);
+        }
+      }
+    });
+    return () => {
+      task.cancel();
+    };
+  }, [
+    favoritesCoverCandidates,
+    favoritesCoverUrl,
+    firstDownloadCovers,
+    isDesktop,
+    playlists,
+    recentCoverCandidates,
+  ]);
 
   const handleSelectSection = (next: SectionKey) => {
     setSection(next);
@@ -1186,22 +1231,13 @@ export default function LibraryScreen(): React.ReactElement {
                     { backgroundColor: colors.bgCell, borderColor: colors.separator },
                   ]}
                 >
-                  {visiblePlaylists.map((playlist, idx) => {
+                  {visiblePlaylists.map((playlist) => {
                     const trackCovers = collectTrackCovers(playlist.tracks);
                     const displayCover = playlist.coverUrl ?? trackCovers[0];
-                    const isLast = idx === visiblePlaylists.length - 1;
                     return (
                       <View
                         key={playlist.id}
-                        style={[
-                          styles.mobilePlaylistRow,
-                          !isLast
-                            ? {
-                                borderBottomWidth: StyleSheet.hairlineWidth,
-                                borderBottomColor: colors.separator,
-                              }
-                            : null,
-                        ]}
+                        style={styles.mobilePlaylistRow}
                       >
                         <Pressable
                           accessibilityRole="button"

@@ -33,6 +33,7 @@ export interface TrackRowProps {
   subtitle?: string;
   trailing?: React.ReactNode;
   showSourceBadge?: boolean;
+  hideBottomBorder?: boolean;
   onCoverFailed?: (track: UnifiedTrack) => void;
   style?: StyleProp<ViewStyle>;
 }
@@ -63,6 +64,7 @@ export const TrackRow = React.memo(function TrackRow({
   subtitle,
   trailing,
   showSourceBadge = false,
+  hideBottomBorder = false,
   onCoverFailed,
   style,
 }: TrackRowProps): React.ReactElement {
@@ -96,7 +98,16 @@ export const TrackRow = React.memo(function TrackRow({
           : colors.label2;
 
   return (
-    <View style={[styles.row, { borderBottomColor: colors.separator }, style]}>
+    <View
+      style={[
+        styles.row,
+        {
+          borderBottomColor: colors.separator,
+          borderBottomWidth: hideBottomBorder ? 0 : StyleSheet.hairlineWidth,
+        },
+        style,
+      ]}
+    >
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={`播放 ${track.meta.title}`}

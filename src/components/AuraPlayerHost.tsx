@@ -377,11 +377,13 @@ export function AuraPlayerHost(): React.ReactElement | null {
 
   const [prewarmed, setPrewarmed] = useState(false);
   const [modalBlocked, setModalBlocked] = useState(false);
+  const [pendingOpenPark, setPendingOpenPark] = useState(false);
   const [measuredMiniHeight, setMeasuredMiniHeight] = useState<number | null>(null);
   const [measuredMiniMetaWidth, setMeasuredMiniMetaWidth] = useState<number | null>(null);
   const [iosLayoutReadyTick, setIosLayoutReadyTick] = useState(0);
   const initializedRef = useRef(false);
   const pendingOpenAfterPrewarmRef = useRef(false);
+  const pendingOpenParkTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const iosLayoutNotifiedRef = useRef(false);
   const iosSurfaceLaidOutRef = useRef(false);
   const iosAnchoredOnTabRef = useRef<boolean | null>(null);
@@ -408,7 +410,9 @@ export function AuraPlayerHost(): React.ReactElement | null {
   }, []);
 
   useEffect(() => {
-    setMeasuredMiniHeight(null);
+    if (Platform.OS !== 'ios') {
+      setMeasuredMiniHeight(null);
+    }
     setMeasuredMiniMetaWidth(null);
   }, [isCapsule]);
   const safeBottom = Math.round(insets.bottom);
@@ -543,7 +547,36 @@ export function AuraPlayerHost(): React.ReactElement | null {
     };
   }, [isMobileNative]);
 
+  useEffect(() => {
+    if (runtimeState.open || runtimeState.interactive || !hasTrack) {
+      if (pendingOpenParkTimerRef.current) {
+        clearTimeout(pendingOpenParkTimerRef.current);
+        pendingOpenParkTimerRef.current = null;
+      }
+      setPendingOpenPark(false);
+    }
+  }, [hasTrack, runtimeState.interactive, runtimeState.open]);
+
+  useEffect(() => {
+    return () => {
+      if (pendingOpenParkTimerRef.current) {
+        clearTimeout(pendingOpenParkTimerRef.current);
+        pendingOpenParkTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const handleOpen = useCallback(() => {
+    // Immediately begin parking the capsule vinyl disc at 0deg on tap rather than
+    // waiting for the native -> JS state event round-trip.
+    setPendingOpenPark(true);
+    if (pendingOpenParkTimerRef.current) {
+      clearTimeout(pendingOpenParkTimerRef.current);
+    }
+    pendingOpenParkTimerRef.current = setTimeout(() => {
+      pendingOpenParkTimerRef.current = null;
+      setPendingOpenPark(false);
+    }, 500);
     if (!prewarmed) {
       pendingOpenAfterPrewarmRef.current = true;
       setPrewarmed(true);
@@ -614,6 +647,10 @@ export function AuraPlayerHost(): React.ReactElement | null {
   // transitions so landing on the MiniPlayer never flashes opaque -> transparent -> blur.
   // Only pause real-time blur while settled full-screen (when the MiniPlayer is invisible).
   const miniBlurActive = !runtimeState.open || runtimeState.interactive;
+  // Park the capsule vinyl disc at 0deg while Aura is expanded or morphing so
+  // the upright (0deg) flying cover lands back into the disc with zero angle flash,
+  // then seamlessly resumes spinning from 0deg once settled collapsed.
+  const parkVinylAtZero = runtimeState.open || runtimeState.interactive || pendingOpenPark;
 
   if (isIOS) {
     // On iOS Fabric, `RCTViewComponentView.invalidateLayer` resets `layer.opacity`
@@ -718,6 +755,7 @@ export function AuraPlayerHost(): React.ReactElement | null {
                 auraHosted
                 blurActive={miniBlurActive}
                 hidden={false}
+                parkVinylAtZero={parkVinylAtZero}
                 onOpenPlayer={handleOpen}
                 onSurfaceHeightChange={handleMiniHeightChange}
                 onMetaWidthChange={handleMiniMetaWidthChange}
@@ -816,8 +854,9 @@ export function AuraPlayerHost(): React.ReactElement | null {
             auraHosted
             blurActive={miniBlurActive}
             hidden={false}
+            parkVinylAtZero={parkVinylAtZero}
             onOpenPlayer={handleOpen}
-            onSurfaceHeightChange={setMeasuredMiniHeight}
+            onSurfaceHeightChange={handleMiniHeightChange}
             onMetaWidthChange={handleMiniMetaWidthChange}
           />
         </View>

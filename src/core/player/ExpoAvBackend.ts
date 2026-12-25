@@ -59,6 +59,7 @@ function buildWebAudioSource(
  */
 export class ExpoAvBackend implements AudioPlaybackBackend {
   private sound: Audio.Sound | null = null;
+  private loadSeq = 0;
   private keepAliveSound: Audio.Sound | null = null;
   private keepAliveActive = false;
   private keepAliveUnloadTimer: ReturnType<typeof setTimeout> | null = null;
@@ -176,7 +177,9 @@ export class ExpoAvBackend implements AudioPlaybackBackend {
     this.errorListener = listener;
   }
 
-  private handleStatus = (status: AVPlaybackStatus): void => {
+  private handleStatusForSound(sourceSound: Audio.Sound, status: AVPlaybackStatus): void {
+    // Ignore stale status/error callbacks from previously unloaded or superseded Sound instances.
+    if (sourceSound !== this.sound) return;
     if (!status.isLoaded) {
       if (status.error) {
         this.errorListener?.(new Error(status.error));
@@ -189,16 +192,18 @@ export class ExpoAvBackend implements AudioPlaybackBackend {
       isPlaying: status.isPlaying,
       didJustFinish: status.didJustFinish,
     });
-  };
+  }
 
   async load(
     uri: string,
     meta?: { title?: string; artist?: string; headers?: Record<string, string> },
   ): Promise<void> {
+    const seq = ++this.loadSeq;
     if (Platform.OS === 'ios') {
       await this.beginTransitionKeepAlive();
     }
     await this.ensureAudioMode();
+    if (seq !== this.loadSeq) return;
 
     const previousSound = this.sound;
     const source = buildWebAudioSource(uri, meta?.headers);
@@ -209,8 +214,13 @@ export class ExpoAvBackend implements AudioPlaybackBackend {
         volume: this.volume,
         progressUpdateIntervalMillis: this.getDesiredProgressIntervalMs(),
       },
-      this.handleStatus,
     );
+    if (seq !== this.loadSeq) {
+      sound.setOnPlaybackStatusUpdate(null);
+      await sound.unloadAsync().catch(() => undefined);
+      return;
+    }
+    sound.setOnPlaybackStatusUpdate((status) => this.handleStatusForSound(sound, status));
     this.sound = sound;
 
     if (previousSound && previousSound !== sound) {
@@ -257,6 +267,7 @@ export class ExpoAvBackend implements AudioPlaybackBackend {
   }
 
   async unload(): Promise<void> {
+    this.loadSeq += 1;
     await this.endTransitionKeepAlive();
     if (!this.sound) return;
     const sound = this.sound;
